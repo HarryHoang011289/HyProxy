@@ -65,6 +65,12 @@ public sealed record SiteConfig
     /// <summary>How long a request or WebSocket may go without any data moving.</summary>
     public int TimeoutSeconds { get; init; } = 100;
 
+    /// <summary>Per client address and site. Zero disables the limit.</summary>
+    public int RequestsPerMinute { get; init; }
+
+    public IReadOnlyDictionary<string, string> RequestHeaders { get; init; } = new Dictionary<string, string>();
+    public IReadOnlyDictionary<string, string> ResponseHeaders { get; init; } = new Dictionary<string, string>();
+
     public HealthCheckSettings HealthCheck { get; init; } = new();
 }
 

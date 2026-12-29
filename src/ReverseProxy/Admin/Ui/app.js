@@ -4,13 +4,14 @@ import { busy, Form } from './form.js';
 import { ApiError, call, isSignedIn, onSignedOut, useKey } from './api.js';
 import { forget, onSaved, refresh, state } from './state.js';
 import * as access from './access.js';
+import * as accounts from './accounts.js';
 import * as certificates from './certificates.js';
 import * as events from './events.js';
 import * as settings from './settings.js';
 import * as sites from './sites.js';
 import * as traffic from './traffic.js';
 
-const pages = { traffic, sites, access, certificates, settings, events };
+const pages = { traffic, sites, access, certificates, settings, accounts, events };
 const interval = 2000;
 
 const main = h('main');
@@ -154,6 +155,7 @@ async function showSignIn(message) {
 
   version.textContent = `Version ${hello.version}`;
   const form = new Form();
+  const username = h('input', { type: 'text', autocomplete: 'username', value: 'admin', required: true, maxlength: 40, spellcheck: 'false' });
   const password = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const button = h('button', { class: 'primary' }, 'Sign in');
   fill(box, brand, message !== undefined && h('p', {}, message), h('form', {
@@ -161,15 +163,15 @@ async function showSignIn(message) {
     onsubmit: event => {
       event.preventDefault();
       form.clear();
-      busy(button, () => call('POST', '/api/sign-in', { password: password.value })).then(({ key }) => {
-        useKey(key);
+      busy(button, () => call('POST', '/api/sign-in', { name: username.value, password: password.value })).then(({ key, name }) => {
+        useKey(key, name);
         poll();
       }, error => {
         form.showError({ problems: [{ field: 'password', message: error.message }] });
         password.select();
       });
     },
-  }, h('input', { type: 'text', autocomplete: 'username', value: 'admin', hidden: true }), form.field('password', 'Password', password), h('div', {}, button)));
+  }, form.field('name', 'Account', username), form.field('password', 'Password', password), h('div', {}, button)));
   password.focus();
 }
 

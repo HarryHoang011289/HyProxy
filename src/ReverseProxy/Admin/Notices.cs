@@ -1,3 +1,4 @@
+using ReverseProxy.Config;
 using ReverseProxy.Hosting;
 using ReverseProxy.Tls;
 
@@ -10,12 +11,12 @@ public sealed record Notice(string Level, string Text, string Page);
 /// <summary>Everything that needs the administrator's attention, worst first.</summary>
 internal static class Notices
 {
-    public static IReadOnlyList<Notice> Find(ProxyServer server, DateTimeOffset now)
+    public static IReadOnlyList<Notice> Find(ProxyServer server, DateTimeOffset now, ConfigSnapshot? snapshot = null)
     {
         var errors = new List<Notice>();
         var warnings = new List<Notice>();
         var infos = new List<Notice>();
-        var config = server.Store.Current.Config;
+        var config = (snapshot ?? server.Store.Current).Config;
 
         foreach (var port in server.Ports.Where(port => port.Problem is not null))
         {
@@ -57,7 +58,6 @@ internal static class Notices
             {
                 warnings.Add(new Notice("warning", $"{site.Name} asks for Windows sign-in (NTLM or Kerberos), which can't pass through this proxy.", "sites"));
             }
-
         }
 
         if (config.Listen.HttpsPort is not null)
@@ -66,7 +66,7 @@ internal static class Notices
                 .Select(host => (host.Name, host.RedirectToHttps, Certificate: server.Certificates.Find(host.Name))).ToList();
             errors.AddRange(hosts.Where(host => host.Certificate is null && host.RedirectToHttps).Select(host => host.Name).Distinct()
                 .Select(name => new Notice("error", $"Visitors of {name} are sent to HTTPS, but the certificate store has no valid certificate for that name.", "certificates")));
-            warnings.AddRange(hosts.Where(host => host.Certificate is not null && ExpiresSoon(host.Certificate, now)).GroupBy(host => host.Certificate!, host => host.Name)
+            warnings.AddRange(hosts.Where(host => host.Certificate is not null && CertificateExpiry.ExpiresSoon(host.Certificate, now)).GroupBy(host => host.Certificate!, host => host.Name)
                 .Select(group => new Notice("warning", $"The certificate for {string.Join(", ", group.Distinct())} expires on {group.Key.Certificate.NotAfter:yyyy-MM-dd}.", "certificates")));
         }
 
@@ -75,19 +75,16 @@ internal static class Notices
             warnings.Add(new Notice("warning", $"{server.TrafficLog.Dropped} requests are missing from the traffic log, because the disk could not keep up.", "settings"));
         }
 
+        if (server.TrafficLog.WriteFailures > 0)
+        {
+            warnings.Add(new Notice("warning", $"{server.TrafficLog.WriteFailures} traffic records could not be confirmed written to disk.", "settings"));
+        }
+
         if (config.Sites.Count > 0 && config.AllowedClients.All(entry => entry is "127.0.0.1" or "::1"))
         {
             infos.Add(new Notice("info", "Only this server itself can connect to the proxy. Add the addresses of your visitors to let them in.", "access"));
         }
 
         return [.. errors, .. warnings, .. infos];
-    }
-
-    /// <summary>A month ahead, or less for certificates that only live a few weeks anyway.</summary>
-    public static bool ExpiresSoon(CertificateEntry entry, DateTimeOffset now)
-    {
-        var lifetime = entry.Certificate.NotAfter - entry.Certificate.NotBefore;
-        var ahead = TimeSpan.FromDays(Math.Min(30, lifetime.TotalDays / 4));
-        return entry.Certificate.NotAfter.ToUniversalTime() - now.UtcDateTime < ahead;
     }
 }

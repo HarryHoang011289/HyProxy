@@ -9,7 +9,9 @@ public sealed class TrafficMonitor(TimeProvider time)
 
     private readonly Lock _lock = new();
     private readonly TrafficRecord[] _latest = new TrafficRecord[Remembered];
-    private readonly Slice[] _slices = new Slice[Slices];
+    private readonly Window _live = new(Slices, SecondsPerSlice);
+    private readonly Window _hour = new(60, 60);
+    private readonly Window _day = new(96, 15 * 60);
     private long _count;
     private int _inProgress;
 
@@ -29,28 +31,10 @@ public sealed class TrafficMonitor(TimeProvider time)
             record = record with { Id = ++_count };
             _latest[(_count - 1) % Remembered] = record;
 
-            var number = SliceNumber(time.GetUtcNow());
-            ref var slice = ref _slices[number % Slices];
-            if (slice.Number != number)
-            {
-                slice = new Slice { Number = number };
-            }
-
-            switch (record.Result)
-            {
-                case TrafficResult.Forwarded when record.Status < 500:
-                case TrafficResult.Redirected:
-                case TrafficResult.VisitorLeft:
-                    slice.Ok++;
-                    break;
-                case TrafficResult.Blocked or TrafficResult.Refused or TrafficResult.NoSite:
-                    slice.Blocked++;
-                    break;
-                default:
-                    slice.Failed++;
-                    break;
-            }
-
+            var now = time.GetUtcNow().ToUnixTimeSeconds();
+            _live.Add(record, now);
+            _hour.Add(record, now);
+            _day.Add(record, now);
             return record;
         }
     }
@@ -82,29 +66,90 @@ public sealed class TrafficMonitor(TimeProvider time)
     {
         lock (_lock)
         {
-            var now = SliceNumber(time.GetUtcNow());
-            var history = new TrafficCount[Slices];
-            for (var i = 0; i < Slices; i++)
-            {
-                var number = now - Slices + 1 + i;
-                var slice = number >= 0 ? _slices[number % Slices] : default;
-                history[i] = slice.Number == number
-                    ? new TrafficCount(number * SecondsPerSlice, slice.Ok, slice.Blocked, slice.Failed)
-                    : new TrafficCount(number * SecondsPerSlice, 0, 0, 0);
-            }
-
-            return history;
+            return _live.Read(time.GetUtcNow().ToUnixTimeSeconds()).Counts;
         }
     }
 
-    private static long SliceNumber(DateTimeOffset moment) => moment.ToUnixTimeSeconds() / SecondsPerSlice;
+    internal TrafficMetrics Metrics()
+    {
+        lock (_lock)
+        {
+            var now = time.GetUtcNow().ToUnixTimeSeconds();
+            return new TrafficMetrics(_hour.Read(now), _day.Read(now));
+        }
+    }
+
+    // Fixed-size buckets keep memory use independent of traffic volume.
+    private sealed class Window(int size, int seconds)
+    {
+        private readonly Slice[] _slices = new Slice[size];
+
+        public void Add(TrafficRecord record, long now)
+        {
+            var number = now / seconds;
+            ref var slice = ref _slices[number % size];
+            if (slice.Number != number)
+            {
+                slice = new Slice { Number = number };
+            }
+
+            switch (record.Result)
+            {
+                case TrafficResult.Forwarded when record.Status < 500:
+                case TrafficResult.Redirected:
+                case TrafficResult.VisitorLeft:
+                    slice.Ok++;
+                    break;
+                case TrafficResult.Blocked or TrafficResult.Refused or TrafficResult.NoSite:
+                    slice.Blocked++;
+                    break;
+                default:
+                    slice.Failed++;
+                    break;
+            }
+
+            slice.Bytes += record.Received + record.Sent;
+            if (record.Method.Length > 0)
+            {
+                slice.Requests++;
+                slice.Duration += record.Milliseconds;
+            }
+        }
+
+        public TrafficWindow Read(long now)
+        {
+            var history = new TrafficCount[size];
+            long bytes = 0, requests = 0;
+            double duration = 0;
+            for (var i = 0; i < size; i++)
+            {
+                var number = now / seconds - size + 1 + i;
+                var slice = number >= 0 ? _slices[number % size] : default;
+                if (slice.Number != number)
+                {
+                    slice = default;
+                }
+
+                history[i] = new TrafficCount(number * seconds, slice.Ok, slice.Blocked, slice.Failed);
+                bytes += slice.Bytes;
+                requests += slice.Requests;
+                duration += slice.Duration;
+            }
+
+            return new TrafficWindow(history, bytes, requests, requests == 0 ? 0 : duration / requests);
+        }
+    }
 
     private struct Slice
     {
-        public long Number;
+        public long Number, Bytes, Requests;
+        public double Duration;
         public int Ok, Blocked, Failed;
     }
 }
 
-/// <param name="Start">Start of the ten seconds, in Unix seconds.</param>
+internal sealed record TrafficMetrics(TrafficWindow Hour, TrafficWindow Day);
+internal sealed record TrafficWindow(TrafficCount[] Counts, long Bytes, long Requests, double MeanMilliseconds);
+
+/// <param name="Start">Start of the bucket, in Unix seconds.</param>
 public readonly record struct TrafficCount(long Start, int Ok, int Blocked, int Failed);

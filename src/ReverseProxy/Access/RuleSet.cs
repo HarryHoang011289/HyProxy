@@ -17,6 +17,35 @@ public sealed class RuleSet
     /// <summary>False when no rule mentions a server, so one check covers all servers of a site.</summary>
     public bool DependsOnServer { get; }
 
+    /// <summary>Filter eligible servers before health and balancing. The preview uses addresses in place of YARP objects.</summary>
+    internal (RuleResult Result, IReadOnlyList<T> Allowed) CheckServers<T>(
+        IPAddress client, string site, RequestPath path, IReadOnlyList<T> servers, Func<T, string> address)
+    {
+        if (!DependsOnServer || servers.Count == 0)
+        {
+            return (Check(client, site, path, ""), servers);
+        }
+
+        var allowed = new List<T>();
+        RuleResult? firstAllowed = null;
+        RuleResult? firstBlocked = null;
+        foreach (var server in servers)
+        {
+            var result = Check(client, site, path, address(server));
+            if (result.Allowed)
+            {
+                firstAllowed ??= result;
+                allowed.Add(server);
+            }
+            else
+            {
+                firstBlocked ??= result;
+            }
+        }
+
+        return (firstAllowed ?? firstBlocked!.Value, allowed);
+    }
+
     /// <summary>May this client reach this path of the site on this particular server?</summary>
     public RuleResult Check(IPAddress client, string site, RequestPath path, string server)
     {

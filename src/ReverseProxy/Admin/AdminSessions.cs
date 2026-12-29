@@ -20,7 +20,16 @@ public sealed class AdminSessions(AdminPassword password, TimeProvider time)
     private int _failures;
     private DateTimeOffset _lockedUntil;
 
-    public async Task<SignIn> SignInAsync(string attempt)
+    internal AdminAccounts Accounts { get; } = new(password);
+
+    public async Task<SignIn> SignInAsync(string attempt, string name = AdminAccounts.Owner)
+    {
+        name = AdminAccounts.Normalize(name);
+        var (stamp, wait) = await CheckAsync(name, attempt);
+        return new SignIn(stamp is null ? null : Start(name, stamp), wait);
+    }
+
+    internal async Task<(string? Stamp, TimeSpan? Wait)> CheckAsync(string name, string attempt)
     {
         // One at a time, so parallel guesses can't slip past the limit.
         await _oneAtATime.WaitAsync();
@@ -29,24 +38,27 @@ public sealed class AdminSessions(AdminPassword password, TimeProvider time)
             var now = time.GetUtcNow();
             if (now < _lockedUntil)
             {
-                return new SignIn(null, _lockedUntil - now);
+                return (null, _lockedUntil - now);
             }
 
-            // Hashing takes a noticeable moment on purpose; keep it off the request threads.
-            if (!await Task.Run(() => password.Verify(attempt)))
+            // Use the owner's hash for an unknown name so a failed check still costs the same work.
+            // Start a session only for the exact stored credential that was checked.
+            var stored = Accounts.Find(name);
+            var check = stored ?? Accounts.Find(AdminAccounts.Owner);
+            if (check is null || !await Task.Run(() => AdminPassword.Verify(attempt, check)) || stored is null)
             {
                 if (++_failures >= FailuresAllowed)
                 {
                     _failures = 0;
                     _lockedUntil = now + LockTime;
-                    return new SignIn(null, LockTime);
+                    return (null, LockTime);
                 }
 
-                return new SignIn(null, null);
+                return (null, null);
             }
 
             _failures = 0;
-            return new SignIn(Start(), null);
+            return (stored.Hash, null);
         }
         finally
         {
@@ -54,8 +66,9 @@ public sealed class AdminSessions(AdminPassword password, TimeProvider time)
         }
     }
 
-    /// <summary>Opens a session without asking for the password, right after it was changed.</summary>
-    public string Start()
+    public string Start() => Start(AdminAccounts.Owner, Accounts.Find(AdminAccounts.Owner)?.Hash ?? throw new InvalidOperationException("No password set."));
+
+    internal string Start(string name, string stamp)
     {
         var now = time.GetUtcNow();
         foreach (var (id, session) in _sessions)
@@ -67,34 +80,39 @@ public sealed class AdminSessions(AdminPassword password, TimeProvider time)
         }
 
         var key = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-        _sessions[IdOf(key)] = new Session { Started = now, LastUsed = now, PasswordStamp = password.Stamp };
+        _sessions[IdOf(key)] = new Session(name, stamp, now);
         return key;
     }
 
-    public bool IsValid(string key)
+    public bool IsValid(string key) => NameOf(key) is not null;
+
+    internal string? NameOf(string key)
     {
         var now = time.GetUtcNow();
-        if (!_sessions.TryGetValue(IdOf(key), out var session) || IsOver(session, now) || session.PasswordStamp != password.Stamp)
+        if (!_sessions.TryGetValue(IdOf(key), out var session) || IsOver(session, now)
+            || session.PasswordStamp != Accounts.Find(session.Name)?.Hash)
         {
-            return false;
+            return null;
         }
 
-        session.LastUsed = now;
-        return true;
+        Interlocked.Exchange(ref session.LastUsed, now.UtcTicks);
+        return session.Name;
     }
 
     public void End(string key) => _sessions.TryRemove(IdOf(key), out _);
 
     private static bool IsOver(Session session, DateTimeOffset now) =>
-        now - session.LastUsed > IdleLimit || now - session.Started > TotalLimit;
+        now.UtcTicks - Interlocked.Read(ref session.LastUsed) > IdleLimit.Ticks || now - session.Started > TotalLimit;
 
     // Looking sessions up by hash means the lookup time says nothing about the key.
     private static string IdOf(string key) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
 
-    private sealed class Session
+    private sealed class Session(string name, string stamp, DateTimeOffset started)
     {
-        public DateTimeOffset Started, LastUsed;
-        public string? PasswordStamp;
+        public string Name { get; } = name;
+        public string PasswordStamp { get; } = stamp;
+        public DateTimeOffset Started { get; } = started;
+        public long LastUsed = started.UtcTicks;
     }
 }
 

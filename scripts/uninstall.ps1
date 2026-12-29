@@ -47,7 +47,7 @@ if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$Ser
 Set-Location $env:windir
 [Environment]::CurrentDirectory = $env:windir
 if (Test-Path $ProgramFolder) {
-    foreach ($file in Get-ChildItem $ProgramFolder -File | Where-Object { $_.Name -like 'ReverseProxy*.exe' -or $_.Name -in 'README.md', 'uninstall.ps1' }) {
+    foreach ($file in Get-ChildItem $ProgramFolder -File | Where-Object { $_.Name -like 'ReverseProxy*.exe' -or $_.Name -in 'README.md', 'uninstall.ps1', 'renew-certificate.ps1' }) {
         # Windows can hold on to the program for a moment after the service has stopped.
         for ($i = 1; Test-Path $file.FullName; $i++) {
             try {

@@ -40,7 +40,8 @@ internal sealed class AdminApp : IAsyncDisposable
         });
 
         _app = builder.Build();
-        var api = new AdminApi(server, password, new AdminSessions(password, time), time, loggerFactory.CreateLogger<AdminApi>());
+        var audit = new AdminAudit(server.Paths, time, loggerFactory.CreateLogger<AdminAudit>());
+        var accounts = new AccountApi(password, new AdminSessions(password, time), audit, loggerFactory.CreateLogger<AccountApi>());
         _app.Use(async (context, next) =>
         {
             // A website elsewhere could point its own name at 127.0.0.1 to get at this page.
@@ -58,7 +59,7 @@ internal sealed class AdminApp : IAsyncDisposable
             if (context.Request.Path.StartsWithSegments("/api"))
             {
                 headers.CacheControl = "no-store";
-                if (!api.IsAuthorized(context))
+                if (!accounts.IsAuthorized(context))
                 {
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     return;
@@ -66,9 +67,11 @@ internal sealed class AdminApp : IAsyncDisposable
             }
 
             await next(context);
+            accounts.RecordSettingsChange(context);
         });
         _app.UseRouting();
-        api.Map(_app);
+        accounts.Map(_app);
+        new AdminApi(server, time).Map(_app);
         foreach (var (path, file) in LoadFiles())
         {
             _app.MapGet(path, (HttpContext context) => file.SendAsync(context));

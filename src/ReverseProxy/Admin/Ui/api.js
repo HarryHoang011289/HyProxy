@@ -1,6 +1,7 @@
 // Talks to the proxy. The session key stays in this browser tab and is sent along with every request.
 
 const storage = 'reverse-proxy-key';
+const accountStorage = 'reverse-proxy-account';
 let key = sessionStorage.getItem(storage);
 let whenSignedOut = () => {};
 
@@ -19,12 +20,16 @@ export function onSignedOut(action) {
   whenSignedOut = action;
 }
 
-export function useKey(newKey) {
+export const currentName = () => sessionStorage.getItem(accountStorage) ?? 'admin';
+
+export function useKey(newKey, name = currentName()) {
   key = newKey;
   if (key === null) {
     sessionStorage.removeItem(storage);
+    sessionStorage.removeItem(accountStorage);
   } else {
     sessionStorage.setItem(storage, key);
+    sessionStorage.setItem(accountStorage, name);
   }
 }
 

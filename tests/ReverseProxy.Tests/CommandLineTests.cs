@@ -17,6 +17,7 @@ public sealed class CommandLineTests : IDisposable
         var program = Path.ChangeExtension(typeof(ConfigStore).Assembly.Location, ".dll");
         using var process = Process.Start(new ProcessStartInfo("dotnet", $"\"{program}\" {arguments} --data \"{_folder.Path}\"")
         {
+            StandardInputEncoding = new System.Text.UTF8Encoding(false),
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
         })!;
         await process.StandardInput.WriteAsync(input);

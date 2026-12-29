@@ -1,4 +1,4 @@
-// The chart of the last ten minutes: one column for every ten seconds, split by what became of the requests.
+// One column per interval, split by request outcome.
 import { h, svg, fill, icon, formatClock, formatNumber } from './dom.js';
 
 const height = 200;
@@ -21,6 +21,7 @@ export function trafficChart() {
   const chart = h('figure', { class: 'chart' }, picture, tooltip);
   let history = [];
   let selected = null;
+  let seconds = 10;
   let geometry = null;
 
   function drawLegend() {
@@ -48,12 +49,12 @@ export function trafficChart() {
         svg('line', { class: tick === 0 ? 'axis' : 'grid', x1: margin.left, x2: width - margin.right, y1: crisp(y(tick)), y2: crisp(y(tick)) }),
         svg('text', { x: margin.left - 8, y: y(tick) + 4, 'text-anchor': 'end' }, formatNumber(tick)),
       ]),
-      history.map((slice, i) => slice.start % 120 === 0 && i > 1 && i < history.length - 1
+      history.map((slice, i) => slice.start % (seconds * (seconds === 900 ? 16 : 12)) === 0 && i > 1 && i < history.length - 1
         && svg('text', { x: margin.left + step * i, y: height - 6, 'text-anchor': 'middle' }, formatClock(new Date(slice.start * 1000), false))),
       selected !== null && svg('rect', { class: 'band', x: margin.left + step * selected, y: margin.top, width: step, height: plotHeight }),
       history.map((slice, i) => column(slice, margin.left + step * i + (step - thickness) / 2, thickness, top)));
     picture.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    picture.setAttribute('aria-label', `Requests in the last ten minutes: ${series.map(({ key, label }) =>
+    picture.setAttribute('aria-label', `Requests per ${seconds} seconds: ${series.map(({ key, label }) =>
       `${label.toLowerCase()} ${history.reduce((sum, slice) => sum + slice[key], 0)}`).join(', ')}. Use the arrow keys to read single values.`);
   }
 
@@ -71,7 +72,7 @@ export function trafficChart() {
 
     const slice = history[selected];
     fill(tooltip,
-      h('div', { class: 'quiet-text' }, `${formatClock(new Date(slice.start * 1000))} to ${formatClock(new Date((slice.start + 10) * 1000))}`),
+      h('div', { class: 'quiet-text' }, `${formatClock(new Date(slice.start * 1000))} to ${formatClock(new Date((slice.start + seconds) * 1000))}`),
       [...series].reverse().map(({ key, label }) => h('div', {}, h('span', { class: `key ${key}` }), h('strong', {}, formatNumber(slice[key])), h('span', { class: 'quiet-text' }, label))));
     const center = margin.left + geometry.step * (selected + 0.5);
     const right = center + 14 + tooltip.offsetWidth <= geometry.width;
@@ -106,10 +107,13 @@ export function trafficChart() {
     legend,
     parts: [chart, details],
     update(newHistory) {
-      const moved = history.length > 0 ? (newHistory[0].start - history[0].start) / 10 : 0;
+      const interval = newHistory[1].start - newHistory[0].start;
+      if (interval !== seconds) selected = null;
+      seconds = interval;
+      const moved = history.length > 0 ? (newHistory[0].start - history[0].start) / seconds : 0;
       history = newHistory;
       if (selected !== null) {
-        selected = selected - moved >= 0 ? selected - moved : null; // Stay on the same ten seconds.
+        selected = selected - moved >= 0 && selected - moved < history.length ? selected - moved : null;
       }
 
       drawLegend();

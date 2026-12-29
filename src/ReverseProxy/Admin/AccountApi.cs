@@ -1,0 +1,212 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Logging;
+using ReverseProxy.Hosting;
+
+namespace ReverseProxy.Admin;
+
+/// <summary>Admin authentication and account management. The original password-only API signs in as admin.</summary>
+internal sealed class AccountApi(AdminPassword password, AdminSessions sessions, AdminAudit audit, ILogger<AccountApi> log)
+{
+    public void Map(IEndpointRouteBuilder routes)
+    {
+        routes.MapGet("/api/hello", () => new { passwordSet = password.IsSet, version = ProxyServer.Version });
+        routes.MapPost("/api/sign-in", SignInAsync);
+        routes.MapPost("/api/sign-out", SignOut);
+        routes.MapPost("/api/password", ChangePasswordAsync);
+        routes.MapGet("/api/accounts", (HttpContext context) => WithAccountFile(() =>
+            Results.Ok(new { Current = Name(context), Names = sessions.Accounts.Names(), Audit = audit.History() }), reading: true));
+        routes.MapPost("/api/accounts", Add);
+        routes.MapDelete("/api/accounts/{name}", Remove);
+    }
+
+    public bool IsAuthorized(HttpContext context)
+    {
+        if (context.Request.Path.Value is "/api/hello" or "/api/sign-in")
+        {
+            return true;
+        }
+
+        if (sessions.NameOf(KeyOf(context)) is not { } name)
+        {
+            return false;
+        }
+
+        context.Features.Set(new Identity(name));
+        return true;
+    }
+
+    public void RecordSettingsChange(HttpContext context)
+    {
+        if (context.Response.StatusCode is < 200 or >= 300 ||
+            context.Request.Method is not ("PUT" or "POST") || context.Features.Get<Identity>() is not { } identity)
+        {
+            return;
+        }
+
+        var action = context.Request.Path.Value?.TrimEnd('/').ToLowerInvariant() switch
+        {
+            "/api/config" => "Saved settings",
+            "/api/config/restore" => "Restored settings from a backup",
+            "/api/config/import" => "Imported settings",
+            _ => null,
+        };
+        if (action is not null)
+        {
+            audit.Record(identity.Name, action);
+        }
+    }
+
+    private static string Name(HttpContext context) => context.Features.GetRequiredFeature<Identity>().Name;
+
+    private static string KeyOf(HttpContext context)
+    {
+        const string scheme = "Bearer ";
+        var header = context.Request.Headers.Authorization.ToString();
+        return header.StartsWith(scheme, StringComparison.Ordinal) ? header[scheme.Length..] : "";
+    }
+
+    private async Task<IResult> SignInAsync(SignInRequest request)
+    {
+        if (!password.IsSet)
+        {
+            return Results.Conflict(new { Message = "No password has been set yet." });
+        }
+
+        var name = AdminAccounts.Normalize(request.Name);
+        var result = await sessions.SignInAsync(request.Password, name);
+        if (result.Key is not null)
+        {
+            audit.Record(name, "Signed in");
+            log.LogInformation(AppEvents.SignedIn, "{Name} signed in to the admin page.", name);
+            return Results.Ok(new { result.Key, Name = name });
+        }
+
+        log.LogWarning(AppEvents.SignInFailed, "Somebody tried to sign in to the admin page with a wrong password.");
+        if (result.Wait is { } wait)
+        {
+            return Results.Json(new { Message = $"Too many wrong passwords. Try again in {Math.Ceiling(wait.TotalSeconds)} seconds." },
+                statusCode: StatusCodes.Status429TooManyRequests);
+        }
+
+        // A mistyped user name may be a password. Do not put it in the audit log.
+        audit.Record("—", "Sign-in failed");
+        return Results.Json(new { Message = "The account name or password is not right." }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    private void SignOut(HttpContext context)
+    {
+        sessions.End(KeyOf(context));
+        audit.Record(Name(context), "Signed out");
+    }
+
+    private async Task<IResult> ChangePasswordAsync(HttpContext context, PasswordRequest request)
+    {
+        var name = Name(context);
+        var (stamp, wait) = await sessions.CheckAsync(name, request.Current);
+        if (stamp is null)
+        {
+            return Results.BadRequest(new { Message = wait is null ? "The current password is not right." : "Too many wrong passwords. Wait a minute, then try again." });
+        }
+
+        if (AdminPassword.FindProblem(request.New) is { } problem)
+        {
+            return Results.BadRequest(new { Message = problem });
+        }
+
+        var replacement = await Task.Run(() => AdminPassword.Create(request.New));
+        return WithAccountFile(() =>
+        {
+            if (!sessions.Accounts.Replace(name, stamp, replacement))
+            {
+                return Results.Conflict(new { Message = "This account changed. Sign in again." });
+            }
+
+            audit.Record(name, "Changed own password");
+            log.LogInformation(AppEvents.PasswordChanged, "{Name} changed their password. Other sessions for this account have ended.", name);
+            return Results.Ok(new { Key = sessions.Start(name, replacement.Hash) });
+        });
+    }
+
+    private IResult Add(HttpContext context, CreateRequest request)
+    {
+        if (Name(context) != AdminAccounts.Owner)
+        {
+            return OwnerOnly();
+        }
+
+        var name = AdminAccounts.Normalize(request.Name);
+        if (!AdminAccounts.Valid(name))
+        {
+            return Results.BadRequest(new { Message = "Use up to 40 letters, digits, underscores, hyphens or dots. Start with a letter or digit." });
+        }
+
+        if (AdminPassword.FindProblem(request.Password) is { } problem)
+        {
+            return Results.BadRequest(new { Message = problem });
+        }
+
+        return WithAccountFile(() =>
+        {
+            if (!sessions.Accounts.Add(name, request.Password))
+            {
+                return Results.Conflict(new { Message = "That account name is already in use." });
+            }
+
+            audit.Record(Name(context), $"Created administrator {name}");
+            return Results.NoContent();
+        });
+    }
+
+    private IResult Remove(HttpContext context, string name)
+    {
+        if (Name(context) != AdminAccounts.Owner)
+        {
+            return OwnerOnly();
+        }
+
+        name = AdminAccounts.Normalize(name);
+        if (name == AdminAccounts.Owner)
+        {
+            return Results.BadRequest(new { Message = "The built-in admin account cannot be removed." });
+        }
+
+        return WithAccountFile(() =>
+        {
+            if (!sessions.Accounts.Remove(name))
+            {
+                return Results.NotFound(new { Message = "No such account." });
+            }
+
+            audit.Record(Name(context), $"Removed administrator {name}");
+            return Results.NoContent();
+        });
+    }
+
+    private IResult WithAccountFile(Func<IResult> action, bool reading = false)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            log.LogError("Could not read or write admin accounts. {Problem}", ex.Message);
+            var message = reading
+                ? "The account file could not be read. Check Events for details."
+                : "The change could not be saved. Check Events for details.";
+            return Results.Json(new { Message = message }, statusCode: StatusCodes.Status500InternalServerError);
+        }
+    }
+
+    private static IResult OwnerOnly() => Results.Json(new { Message = "Only admin can manage accounts." },
+        statusCode: StatusCodes.Status403Forbidden);
+
+    private sealed record Identity(string Name);
+    private sealed record SignInRequest(string Password, string Name = AdminAccounts.Owner);
+    private sealed record CreateRequest(string Name, string Password);
+    private sealed record PasswordRequest(string Current, string New);
+}

@@ -1,14 +1,19 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using ReverseProxy.Access;
+using ReverseProxy.Config;
 using ReverseProxy.Traffic;
 using Yarp.ReverseProxy.Model;
 
 namespace ReverseProxy.Proxying;
 
 /// <summary>Collects, while a request is handled, what the traffic log will say about it.</summary>
-internal sealed class RequestNote
+internal sealed class RequestNote(ConfigSnapshot snapshot)
 {
+    /// <summary>Captured once per request, including requests on a reused connection.</summary>
+    public ConfigSnapshot Snapshot { get; } = snapshot;
+    public SiteConfig Settings { get; set; } = null!; // Assigned by routing before rules or transforms run.
+
     /// <summary>Set when the proxy itself decided the outcome; null when the request went to a server.</summary>
     public TrafficResult? Result { get; set; }
 

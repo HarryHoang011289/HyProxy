@@ -47,8 +47,9 @@ public class RoutingTests
             var record = await proxy.LoggedAsync(record => record.Host.StartsWith(host, StringComparison.OrdinalIgnoreCase) && record.Path == path);
             Assert.Equal((host, path, site), (host, path, record.Site));
 
-            // The admin page's access test has its own copy of this logic. It must give the same answer.
-            Assert.Equal(site, proxy.Server.Store.Current.Active.MatchSite(host, path)?.Name);
+            var preview = proxy.Server.Store.Current.Active.PreviewAccess(IPAddress.Loopback, new Uri(proxy.Url(host, path)));
+            Assert.True(preview.Allowed);
+            Assert.Contains($"site \"{site}\"", preview.Message);
         }
     }
 
@@ -95,6 +96,8 @@ public class RoutingTests
         await using var backend = await TestBackend.StartAsync();
         await using var proxy = await TestProxy.StartAsync(TestProxy.Config(TestProxy.Site("intranet", backend.Address) with { Path = "/app" }));
         Assert.StartsWith("HTTP/1.1 404", await RawHttp.SendAsync(proxy.HttpPort, $"GET {path} HTTP/1.1\r\nHost: intranet.example.com\r\nConnection: close\r\n\r\n"));
+        var preview = proxy.Server.Store.Current.Active.PreviewAccess(IPAddress.Loopback, new Uri(proxy.Url("intranet.example.com", path)));
+        Assert.False(preview.Allowed);
         Assert.Empty(backend.Requests);
     }
 

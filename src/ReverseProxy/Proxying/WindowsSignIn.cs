@@ -1,5 +1,7 @@
 using System.Net.Http.Headers;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
+using ReverseProxy.Traffic;
 
 namespace ReverseProxy.Proxying;
 
@@ -10,6 +12,16 @@ namespace ReverseProxy.Proxying;
 /// </summary>
 internal static class WindowsSignIn
 {
+    public static void Refuse(HttpContext context)
+    {
+        var note = RequestNote.Of(context);
+        context.Response.StatusCode = StatusCodes.Status502BadGateway;
+        note.Result = TrafficResult.ServerError;
+        note.Detail = "Windows sign-in (NTLM or Kerberos) can't pass through the proxy";
+        note.Page = ("Windows sign-in is not supported",
+            "This site asks for Windows sign-in (NTLM or Kerberos), which can't pass through this proxy. Please tell the administrator.");
+    }
+
     public static bool IsScheme(string? headerValue) =>
         headerValue is not null
         && (headerValue.StartsWith("NTLM", StringComparison.OrdinalIgnoreCase) || headerValue.StartsWith("Negotiate", StringComparison.OrdinalIgnoreCase));

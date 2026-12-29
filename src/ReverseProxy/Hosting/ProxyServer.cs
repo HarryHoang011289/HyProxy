@@ -22,7 +22,12 @@ public sealed class ProxyServer : IAsyncDisposable
     private readonly AdminApp _adminApp;
     private readonly AdminPassword _password;
     private readonly CancellationTokenSource _stopping = new();
+    private readonly Lock _lifetime = new();
     private Task _background = Task.CompletedTask;
+    private Task? _shutdown;
+    private Task? _disposal;
+    private bool _proxyStarting;
+    private bool _adminStarting;
 
     /// <param name="certificateStore">The computer's own store on a server; tests use the current user's.</param>
     public ProxyServer(AppPaths paths, EventBuffer events, ILoggerFactory loggerFactory, TimeProvider time,
@@ -59,12 +64,23 @@ public sealed class ProxyServer : IAsyncDisposable
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        SetPorts(Store.Current);
-        Store.Changed += SetPorts;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SetPorts(Store.Current);
+            Store.Changed += SetPorts;
 
-        await Proxy.StartAsync(cancellationToken);
-        await _adminApp.StartAsync(cancellationToken);
-        _background = Task.WhenAll(Store.WatchAsync(), Certificates.WatchAsync(), RemindOfExpiryAsync());
+            _proxyStarting = true;
+            await Proxy.StartAsync(cancellationToken);
+            _adminStarting = true;
+            await _adminApp.StartAsync(cancellationToken);
+            _background = Task.WhenAll(Store.WatchAsync(), Certificates.WatchAsync(), RemindOfExpiryAsync());
+        }
+        catch
+        {
+            await StopAsync(CancellationToken.None);
+            throw;
+        }
 
         _log.LogInformation(AppEvents.Started, "ReverseProxy {Version} started. Admin page: http://localhost:{Port}",
             Version, _admin.Open?.Port ?? Store.Current.Config.Listen.AdminPort);
@@ -74,25 +90,54 @@ public sealed class ProxyServer : IAsyncDisposable
         }
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        lock (_lifetime)
+        {
+            return _shutdown ??= ShutdownAsync(cancellationToken);
+        }
+    }
+
+    private async Task ShutdownAsync(CancellationToken cancellationToken)
     {
         Store.Changed -= SetPorts;
         using var drain = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         drain.CancelAfter(DrainTime);
-        await Task.WhenAll(Proxy.StopAsync(drain.Token), _adminApp.StopAsync(drain.Token));
+        try
+        {
+            await Task.WhenAll(_proxyStarting ? Proxy.StopAsync(drain.Token) : Task.CompletedTask,
+                _adminStarting ? _adminApp.StopAsync(drain.Token) : Task.CompletedTask);
+        }
+        finally
+        {
+            await _stopping.CancelAsync();
+            Store.Dispose();
+            Certificates.Dispose();
+            await Task.WhenAll(_background, TrafficLog.StopAsync(cancellationToken));
+        }
 
-        await _stopping.CancelAsync();
-        Store.Dispose();
-        Certificates.Dispose();
-        await _background;
-        await TrafficLog.DisposeAsync();
         _log.LogInformation(AppEvents.Stopped, "ReverseProxy stopped.");
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        await Proxy.DisposeAsync();
-        await _adminApp.DisposeAsync();
+        lock (_lifetime)
+        {
+            return new ValueTask(_disposal ??= DisposeResourcesAsync());
+        }
+    }
+
+    private async Task DisposeResourcesAsync()
+    {
+        try
+        {
+            await StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _stopping.Dispose();
+            await Task.WhenAll(Proxy.DisposeAsync().AsTask(), _adminApp.DisposeAsync().AsTask());
+        }
     }
 
     private void SetPorts(ConfigSnapshot snapshot)
@@ -114,7 +159,7 @@ public sealed class ProxyServer : IAsyncDisposable
                 var hosts = Store.Current.Config.Sites.SelectMany(site => site.Hosts).Distinct();
                 foreach (var (host, certificate) in hosts.Select(host => (host, Certificates.Find(host))))
                 {
-                    if (certificate is not null && Notices.ExpiresSoon(certificate, _time.GetUtcNow()))
+                    if (certificate is not null && CertificateExpiry.ExpiresSoon(certificate, _time.GetUtcNow()))
                     {
                         _log.LogWarning(AppEvents.CertificateExpiring, "The certificate for {Host} expires on {Date:yyyy-MM-dd}.", host, certificate.Certificate.NotAfter);
                     }

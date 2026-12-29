@@ -1,6 +1,5 @@
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.Logging;
-using ReverseProxy.Admin;
 using ReverseProxy.Hosting;
 using ReverseProxy.Tls;
 
@@ -92,6 +91,6 @@ public sealed class CertificateTests : IDisposable
     {
         _store.Add([_domain], daysAgo, daysLeft);
         using var catalog = Open();
-        Assert.Equal(soon, Notices.ExpiresSoon(catalog.Find(_domain)!, DateTimeOffset.UtcNow));
+        Assert.Equal(soon, CertificateExpiry.ExpiresSoon(catalog.Find(_domain)!, DateTimeOffset.UtcNow));
     }
 }

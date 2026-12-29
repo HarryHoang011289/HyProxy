@@ -10,7 +10,7 @@ const rowsToShow = 200;
 const results = {
   forwarded: ({ status }) => status >= 500 ? ['error', `${status} from server`] : [null, status === 101 ? 'WebSocket' : `${status}`],
   redirected: () => [null, 'Sent to https'],
-  blocked: () => ['blocked', 'Blocked'],
+  blocked: ({ status }) => ['blocked', status === 429 ? 'Rate limited' : 'Blocked'],
   refused: () => ['blocked', 'Turned away'],
   noSite: () => ['blocked', 'No such site'],
   serverError: ({ status }) => ['error', `Failed (${status})`],
@@ -27,6 +27,11 @@ export const title = 'Traffic';
 
 export function open(page) {
   const chart = trafficChart();
+  const metrics = h('p', { class: 'quiet-text' });
+  const period = h('select', { 'aria-label': 'Chart period', onchange: updateChart },
+    h('option', { value: 'live' }, '10 minutes'),
+    h('option', { value: 'hour' }, '1 hour'),
+    h('option', { value: 'day' }, '24 hours'));
   const inProgress = h('span', { class: 'quiet-text' });
   const body = h('tbody');
   const nothing = h('p', { class: 'empty' });
@@ -41,7 +46,7 @@ export function open(page) {
   fill(page,
     h('header', {}, h('h1', {}, title)),
     steps,
-    h('section', {}, h('header', {}, h('h2', {}, 'Requests in the last ten minutes'), inProgress), chart.legend, chart.parts),
+    h('section', {}, h('header', {}, h('h2', {}, 'Requests'), inProgress, period), chart.legend, chart.parts, metrics),
     h('section', {},
       h('header', {}, h('h2', {}, 'Latest requests'), h('div', { class: 'toolbar' }, search, kind, pause)),
       h('div', { class: 'table' }, h('table', { class: 'requests' },
@@ -77,9 +82,23 @@ export function open(page) {
     }
   }
 
+  function updateChart() {
+    const data = state.live.metrics[period.value];
+    chart.update(data?.counts ?? state.live.history);
+    metrics.hidden = !data;
+    if (data) {
+      metrics.textContent = [
+        count(data.requests, 'HTTP request'),
+        'Mean duration ' + formatDuration(data.meanMilliseconds),
+        formatBytes(data.bytes) + ' transferred',
+        'History since service start, including the current interval',
+      ].join(' · ');
+    }
+  }
+
   function update() {
     fill(steps, state.config.sites.length === 0 && firstSteps());
-    chart.update(state.live.history);
+    updateChart();
     inProgress.textContent = `${count(state.live.inProgress, 'request')} in progress now`;
     const latest = state.requests[0]?.id ?? 0;
     if (paused || latest === newest) {
@@ -107,7 +126,7 @@ export function open(page) {
 function row(request) {
   const [picture, text] = results[request.result](request);
   const address = request.method === '' ? 'Connection attempt' : `${request.method} ${request.host}${request.path}`;
-  const detail = request.result === 'blocked' ? `By the rule "${request.detail}"` : request.detail;
+  const detail = request.result === 'blocked' && request.status !== 429 ? `By the rule "${request.detail}"` : request.detail;
   const size = request.received + request.sent;
   return h('tr', {},
     h('td', {}, formatTime(new Date(request.time))),

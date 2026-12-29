@@ -151,6 +151,37 @@ public sealed class TrafficLogTests : IDisposable
     }
 
     [Fact]
+    public async Task Shutdown_does_not_retry_each_record_when_the_log_is_unavailable()
+    {
+        File.WriteAllText(_folder.Paths.TrafficLogs, "a file where the folder should be");
+        await using var log = Open();
+        for (var i = 0; i < 120; i++)
+        {
+            log.Add(Record());
+        }
+
+        await Eventually.TrueAsync(() => log.Problem is not null);
+        await log.StopAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        Assert.Equal(0, log.Dropped);
+        Assert.True(log.WriteFailures > 0);
+        Assert.Equal(120, log.WriteFailures + log.Discarded);
+    }
+
+    [Fact]
+    public async Task A_normal_shutdown_flushes_multiple_batches_and_can_be_called_twice()
+    {
+        await using var log = Open();
+        for (var i = 0; i < 2500; i++)
+        {
+            log.Add(Record());
+        }
+
+        await Task.WhenAll(log.StopAsync(TestContext.Current.CancellationToken), log.StopAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(2501, File.ReadLines(Path.Combine(_folder.Paths.TrafficLogs, Assert.Single(Files()))).Count());
+        Assert.Equal(0, log.Dropped + log.WriteFailures + log.Discarded);
+    }
+
+    [Fact]
     public async Task Recovers_when_the_log_can_be_written_again()
     {
         File.WriteAllText(_folder.Paths.TrafficLogs, "a file where the folder should be");
@@ -161,6 +192,7 @@ public sealed class TrafficLogTests : IDisposable
         File.Delete(_folder.Paths.TrafficLogs);
         log.Add(Record("/written"));
         await Eventually.TrueAsync(() => log.Problem is null);
+        Assert.Equal(1, log.WriteFailures);
         Assert.Contains("/written", ReadWhileOpen(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-10.csv")));
     }
 }

@@ -57,6 +57,7 @@ export function remember(part) {
  * @param isSame From remember(). If somebody else has changed the same part in the meantime, nothing is saved.
  */
 export async function save(change, isSame = () => true) {
+  if (state.live.sync.role === 'follower') throw new Error('Edit these settings on the publisher.');
   for (let firstTry = true; ; firstTry = false) {
     if (!isSame()) {
       throw new ApiError(409, { message: 'This was changed somewhere else in the meantime. Open it again to see how it is now.' });
@@ -77,4 +78,10 @@ export async function save(change, isSame = () => true) {
       Object.assign(state, await call('GET', '/api/config'));
     }
   }
+}
+
+// A full replacement must never be retried against a version the operator hasn't reviewed.
+export async function replaceConfig(operation, body, basedOn) {
+  Object.assign(state, await call('POST', '/api/config/' + operation, { ...body, basedOn }));
+  whenSaved();
 }

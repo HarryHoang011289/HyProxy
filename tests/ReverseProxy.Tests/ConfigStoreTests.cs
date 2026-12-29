@@ -177,11 +177,198 @@ public sealed class ConfigStoreTests : IDisposable
         for (var i = 1; i <= 25; i++)
         {
             store.Save(store.Current.Config with { Log = new() { KeepDays = i } }, store.Current.Version);
-            Thread.Sleep(2); // The names of the backups carry the time in milliseconds.
         }
 
         var backups = Directory.GetFiles(_folder.Paths.Backups).Order().ToList();
         Assert.Equal(20, backups.Count);
         Assert.Contains("\"keepDays\": 24", File.ReadAllText(backups[^1]));
+    }
+
+    [Fact]
+    public void Saving_before_the_next_poll_preserves_a_valid_manual_edit()
+    {
+        using var store = Open();
+        var first = store.Current;
+        var stamp = File.GetLastWriteTimeUtc(_folder.Paths.Config);
+        var disk = first.Config with { Log = new() { KeepDays = 12 } };
+        File.WriteAllBytes(_folder.Paths.Config, ConfigJson.Write(disk));
+        File.SetLastWriteTimeUtc(_folder.Paths.Config, stamp);
+
+        var stale = store.Save(first.Config with { Log = new() { KeepDays = 15 } }, first.Version);
+
+        Assert.True(stale.Outdated);
+        Assert.Equal(12, store.Current.Config.Log.KeepDays);
+        Assert.Equal(ConfigJson.Write(disk), File.ReadAllBytes(_folder.Paths.Config));
+        var previous = Assert.Single(store.History());
+        Assert.False(store.Restore(previous.Id, stale.Current.Version).Outdated);
+        Assert.Equal(first.Version, store.Current.Version);
+    }
+
+    [Fact]
+    public async Task A_slow_subscriber_cannot_reorder_commits_or_hold_the_writer_lock()
+    {
+        using var store = Open();
+        using var resume = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var token = TestContext.Current.CancellationToken;
+        var observed = new List<int>();
+        store.Changed += snapshot =>
+        {
+            if (snapshot.Config.Log.KeepDays == 12)
+            {
+                entered.SetResult();
+                resume.Wait(TimeSpan.FromSeconds(10), token);
+            }
+        };
+        store.Changed += snapshot => observed.Add(snapshot.Config.Log.KeepDays);
+
+        SaveResult Change(int days) => store.Save(store.Current.Config with { Log = new() { KeepDays = days } }, store.Current.Version);
+        var first = Task.Run(() => Change(12), token);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            var second = await Task.Run(() => Change(15), token).WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.False(second.Outdated);
+        }
+        finally
+        {
+            resume.Set();
+            await first;
+        }
+
+        Assert.Equal([12, 15], observed);
+        Assert.Equal(15, store.Current.Config.Log.KeepDays);
+    }
+
+    [Fact]
+    public void A_failing_subscriber_does_not_break_other_subscribers_or_later_updates()
+    {
+        using var store = Open();
+        store.Changed += _ => throw new InvalidOperationException("Test subscriber failed.");
+        var observed = new List<int>();
+        store.Changed += snapshot => observed.Add(snapshot.Config.Log.KeepDays);
+        store.Save(store.Current.Config with { Log = new() { KeepDays = 11 } }, store.Current.Version);
+        Edit("""{ "log": { "keepDays": 12 } }""");
+        store.LookForChanges();
+        Assert.Equal([11, 12], observed);
+    }
+
+    [Fact]
+    public void Import_and_rollback_use_validation_history_and_conflict_checks()
+    {
+        using var store = Open();
+        var first = store.Current;
+        Assert.NotEmpty(store.Import("{broken", first.Version).Problems);
+        Assert.NotEmpty(store.Import("""{ "log": { "keepDays": -1 } }""", first.Version).Problems);
+        Assert.Empty(store.History());
+
+        var imported = store.Import("""{ "log": { "keepDays": 12 }, }""", first.Version);
+        Assert.Empty(imported.Problems);
+        var backup = Assert.Single(store.History());
+        Assert.True(backup.Bytes > 0);
+        Assert.NotEmpty(store.Restore("../config.json", imported.Current.Version).Problems);
+        Assert.True(store.Import("{}", first.Version).Outdated);
+        Assert.True(store.Restore(backup.Id, first.Version).Outdated);
+        Assert.Equal(12, store.Current.Config.Log.KeepDays);
+        Assert.Equal(ConfigJson.Write(imported.Current.Config), store.Export());
+
+        var restored = store.Restore(backup.Id, imported.Current.Version);
+        Assert.Empty(restored.Problems);
+        Assert.Equal(first.Version, store.Current.Version);
+        Assert.Equal(2, store.History().Count);
+        Assert.Equal(imported.Current.Version, store.Restore(store.History()[0].Id, first.Version).Current.Version);
+    }
+
+    [Fact]
+    public void Legacy_backup_names_still_work_and_damaged_backups_are_rejected()
+    {
+        using var store = Open();
+        Directory.CreateDirectory(_folder.Paths.Backups);
+        var id = "config-20251201-153030-125.json";
+        var file = Path.Combine(_folder.Paths.Backups, id);
+        File.WriteAllText(file, "{broken");
+        Assert.Equal(id, Assert.Single(store.History()).Id);
+        Assert.NotEmpty(store.Restore(id, store.Current.Version).Problems);
+        File.WriteAllText(file, """{ "log": { "keepDays": 12 } }""");
+        Assert.Empty(store.Restore(id, store.Current.Version).Problems);
+        Assert.Equal(12, store.Current.Config.Log.KeepDays);
+    }
+
+    [Fact]
+    public void Shared_settings_have_one_writer_and_followers_keep_local_ports_and_a_cached_copy()
+    {
+        using var shared = new TestFolder();
+        using var local = new TestFolder();
+        var log = NullLogger<ConfigStore>.Instance;
+        using var primary = new ConfigSync("publisher", shared.Path, log);
+        using var replica = new ConfigSync("follower", shared.Path, log);
+        using var other = new ConfigSync("publisher", shared.Path, log);
+        using var publisher = new ConfigStore(_folder.Paths, log, primary);
+        File.WriteAllText(_folder.Paths.Password, "machine-local password data");
+        File.WriteAllText(local.Paths.Config, """{ "listen": { "httpPort": 8060 } }""");
+        using var follower = new ConfigStore(local.Paths, log, replica);
+
+        replica.Check(follower, CancellationToken.None);
+        Assert.NotNull(follower.SyncStatus.Problem);
+        publisher.Save(publisher.Current.Config with { Sites = [Site] }, publisher.Current.Version);
+        primary.Check(publisher, CancellationToken.None);
+        Assert.Null(publisher.SyncStatus.Problem);
+        other.Check(publisher, CancellationToken.None);
+        Assert.NotNull(other.Status.Problem);
+        Assert.False(File.Exists(shared.Paths.Password));
+        var file = Path.Combine(shared.Path, "hyproxy.settings.json");
+        Assert.Equal(publisher.Export(), File.ReadAllBytes(file));
+
+        replica.Check(follower, CancellationToken.None);
+        Assert.Null(follower.SyncStatus.Problem);
+        var current = follower.Current;
+        Assert.Equal(8060, current.Config.Listen.HttpPort);
+        Assert.Equal("Intranet", Assert.Single(current.Config.Sites).Name);
+        Assert.NotEmpty(follower.Save(new ProxyConfig(), current.Version).Problems);
+        Assert.NotEmpty(follower.Restore(Assert.Single(follower.History()).Id, current.Version).Problems);
+        Assert.NotEmpty(follower.Import("{}", current.Version).Problems);
+
+        replica.Check(follower, CancellationToken.None);
+        Assert.Single(follower.History());
+        File.WriteAllText(file, """{ "log": { "keepDays": 0 } }""");
+        replica.Check(follower, CancellationToken.None);
+        Assert.NotNull(follower.SyncStatus.Problem);
+        Assert.Same(current, follower.Current);
+        using var restarted = new ConfigStore(local.Paths, log, replica);
+        Assert.Equal(current.Version, restarted.Current.Version);
+    }
+
+    [Fact]
+    public void Misconfigured_synchronization_does_not_silently_enable_local_edits()
+    {
+        var log = NullLogger<ConfigStore>.Instance;
+        Assert.Throws<ArgumentException>(() => new ConfigSync("follower", "relative", log));
+        Assert.Throws<ArgumentException>(() => new ConfigSync(null, _folder.Path, log));
+        Assert.Throws<ArgumentException>(() => new ConfigSync("unknown", _folder.Path, log));
+    }
+
+    [Fact]
+    public async Task Watchers_propagate_valid_changes_and_stop_with_the_store()
+    {
+        using var shared = new TestFolder();
+        using var local = new TestFolder();
+        var log = NullLogger<ConfigStore>.Instance;
+        using var publisher = new ConfigStore(_folder.Paths, log, new ConfigSync("publisher", shared.Path, log));
+        using var follower = new ConfigStore(local.Paths, log, new ConfigSync("follower", shared.Path, log));
+        var publishing = publisher.WatchAsync();
+        var following = follower.WatchAsync();
+        try
+        {
+            await Eventually.TrueAsync(() => publisher.SyncStatus.Problem is null && follower.SyncStatus.Problem is null);
+            publisher.Save(publisher.Current.Config with { Sites = [Site] }, publisher.Current.Version);
+            await Eventually.TrueAsync(() => follower.Current.Version == publisher.Current.Version);
+            Assert.Equal("Intranet", Assert.Single(follower.Current.Config.Sites).Name);
+        }
+        finally
+        {
+            publisher.Dispose();
+            follower.Dispose();
+            await Task.WhenAll(publishing, following).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        }
     }
 }

@@ -4,6 +4,8 @@ import { ask, busy, lines, number, openEditor, readLines, select, toast } from '
 import { call } from './api.js';
 import { remember, save, state } from './state.js';
 
+import { changeSite, parseHeaders } from './site-edit.js';
+
 const balancing = {
   roundRobin: 'Each server in turn',
   leastBusy: 'The server with the fewest requests in progress',
@@ -66,6 +68,7 @@ function describe(site, index, listen, activity) {
     site.servers.length > 1 && balancing[site.loadBalancing],
     site.stickySessions && 'Visitors stay on the same server',
     site.redirectToHttps && 'http:// is sent to https://',
+    site.requestsPerMinute > 0 && `${site.requestsPerMinute} requests per minute per client IP`,
     site.stripPath && `${site.path} is removed before passing on`,
     !site.healthCheck.enabled && 'Servers are not checked regularly',
   ].filter(Boolean);
@@ -113,12 +116,13 @@ function describeCertificate({ host, found, expires, soon, trusted }, site) {
 }
 
 async function remove(site) {
-  if (await ask(`Delete ${site.name}?`, 'Visitors can\'t open this site any more. Rules that name only this site or its servers are deleted with it.', 'Delete site')) {
+  const index = state.config.sites.findIndex(other => other.name === site.name);
+  if (index < 0) return;
+  const unchanged = remember(config => [config.sites, config.rules]);
+  const affected = changeSite(structuredClone(state.config), index, null);
+  if (await ask(`Delete ${site.name}?`, ['Visitors will lose access to this site.', ...affected].join(' '), 'Delete site')) {
     try {
-      await save(config => {
-        config.sites = config.sites.filter(other => other.name !== site.name);
-        forgetInRules(config);
-      });
+      await save(config => changeSite(config, index, null), unchanged);
       toast(`${site.name} was deleted.`);
     } catch (error) {
       toast(error.message);
@@ -126,23 +130,11 @@ async function remove(site) {
   }
 }
 
-/** Takes sites and servers that no longer exist out of the rules. */
-function forgetInRules(config) {
-  const names = new Set(config.sites.map(site => site.name));
-  const addresses = new Set(config.sites.flatMap(site => site.servers.map(server => server.address)));
-  config.rules = config.rules.flatMap(rule => {
-    const sites = rule.sites.filter(name => names.has(name));
-    const servers = rule.servers.filter(address => addresses.has(address));
-    // A rule whose last site is gone must not turn into a rule for all sites.
-    const empty = (rule.sites.length > 0 && sites.length === 0) || (rule.servers.length > 0 && servers.length === 0);
-    return empty ? [] : [{ ...rule, sites, servers }];
-  });
-}
-
 /** Opens the editor for the site at this position, or for a new one. */
 function edit(index) {
   const site = index === undefined ? newSite : structuredClone(state.config.sites[index]);
-  const isSame = remember(config => config.sites[index]);
+  const isSame = remember(config => [config.sites, config.rules]);
+  let originals;
   let read;
 
   openEditor(site.name === '' ? 'Add site' : `Edit ${site.name}`, form => {
@@ -153,6 +145,7 @@ function edit(index) {
       path: healthPath.value,
       acceptAnyCertificate: anyCertificate.control.checked,
     }), rowCount => { together.hidden = rowCount < 2; });
+    originals = servers.originals;
     const policy = select(site.loadBalancing, balancing);
     const sticky = form.check('stickySessions', 'Keep each visitor on the same server', site.stickySessions, 'For sites that forget the sign-in or the shopping cart when a request reaches another server. Uses a cookie.');
     const together = h('div', { class: 'fields', hidden: site.servers.length < 2 }, form.field('loadBalancing', 'Share the requests', policy), sticky.field);
@@ -162,6 +155,10 @@ function edit(index) {
     const originalHost = form.check('sendOriginalHost', 'Tell the server which name the visitor used', site.sendOriginalHost, 'Switch off if the server only answers to its own name.');
     const anyCertificate = form.check('acceptAnyCertificate', 'Accept any certificate from https:// servers', site.acceptAnyCertificate, 'For servers with a self-signed certificate. The connection to them is encrypted, but not checked.');
     const timeout = number(site.timeoutSeconds, 1, 86400);
+    const limit = number(site.requestsPerMinute ?? 0, 0, 1000000);
+    const headerText = headers => lines(Object.entries(headers ?? {}).map(([name, value]) => name + ': ' + value));
+    const requestHeaders = headerText(site.requestHeaders);
+    const responseHeaders = headerText(site.responseHeaders);
     const check = form.check('healthCheck.enabled', 'Check regularly whether the servers are up', site.healthCheck.enabled);
     const healthPath = h('input', { value: site.healthCheck.path });
     const interval = number(site.healthCheck.intervalSeconds, 2, 3600);
@@ -179,6 +176,9 @@ function edit(index) {
       stripPath: strip.control.checked,
       sendOriginalHost: originalHost.control.checked,
       acceptAnyCertificate: anyCertificate.control.checked,
+      requestsPerMinute: limit.valueAsNumber || 0,
+      requestHeaders: parseHeaders(requestHeaders.value),
+      responseHeaders: parseHeaders(responseHeaders.value),
       timeoutSeconds: timeout.valueAsNumber || 0,
       healthCheck: { enabled: check.control.checked, path: healthPath.value, intervalSeconds: interval.valueAsNumber || 0, requireSuccess: strict.control.checked },
     });
@@ -193,34 +193,25 @@ function edit(index) {
         form.field('path', 'Path', path, 'With /app, only addresses that start with /app belong to this site. / means everything.'), strip.field,
         originalHost.field, anyCertificate.field,
         form.field('timeoutSeconds', 'Give up after this many seconds without data', timeout, 'Also closes WebSockets that are silent for so long.'),
+        form.field('requestsPerMinute', 'Requests per minute per client IP', limit, '0 means unlimited. Counts reset each minute on each proxy.'),
+        form.field('requestHeaders', 'Set request headers', requestHeaders, 'One per line, for example X-Site: Intranet. Keep secrets out of settings.'),
+        form.field('responseHeaders', 'Set response headers', responseHeaders, 'One per line, for example X-Frame-Options: SAMEORIGIN. Existing values are replaced.'),
         check.field,
         h('div', { class: 'side-by-side' },
           form.field('healthCheck.path', 'Page to check', healthPath),
           form.field('healthCheck.intervalSeconds', 'Seconds between checks', interval)),
         strict.field)),
     ];
-  }, () => save(config => {
+  }, async () => {
     const edited = read();
-    config.sites[index ?? config.sites.length] = edited;
-    if (index !== undefined) {
-      renameInRules(config, site, edited);
+    const original = originals();
+    const apply = config => changeSite(config, index, edited, original);
+    const affected = apply(structuredClone(state.config));
+    if (affected.length && !await ask('Update access rules?', affected.join('. '), 'Save changes')) {
+      throw new Error('No changes were saved.');
     }
-
-    forgetInRules(config);
-  }, isSame), () => `sites[${index ?? state.config.sites.length}].`);
-}
-
-/** Rules refer to sites and servers by name and address. They follow when one of them is changed. */
-function renameInRules(config, old, edited) {
-  for (const rule of config.rules) {
-    rule.sites = rule.sites.map(name => name === old.name ? edited.name.trim() : name);
-    if (old.servers.length === edited.servers.length) {
-      rule.servers = rule.servers.map(address => {
-        const position = old.servers.findIndex(server => server.address === address);
-        return position < 0 ? address : edited.servers[position].address.trim();
-      });
-    }
-  }
+    await save(apply, isSame);
+  }, () => `sites[${index ?? state.config.sites.length}].`);
 }
 
 /** The list of servers in the editor. */
@@ -245,6 +236,7 @@ function serverRows(form, servers, testOptions, onchange) {
         row.remove();
         onchange(rows.children.length);
       }), answer);
+    row.originalAddress = server.address;
     row.read = () => ({ address: address.value, enabled: enabled.checked });
     form.watch(() => `servers[${[...rows.children].indexOf(row)}]`, address, row);
     rows.append(row);
@@ -258,5 +250,5 @@ function serverRows(form, servers, testOptions, onchange) {
     h('span', { class: 'quiet-text' }, 'Where the site really runs. With several servers, the proxy shares the requests between them and skips any that are down.'),
     rows, h('div', { class: 'buttons' }, addButton));
   form.watch('servers', addButton, element);
-  return { element, read: () => [...rows.children].map(row => row.read()) };
+  return { element, originals: () => [...rows.children].map(row => row.originalAddress), read: () => [...rows.children].map(row => row.read()) };
 }

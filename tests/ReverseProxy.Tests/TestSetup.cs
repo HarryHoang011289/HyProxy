@@ -12,6 +12,9 @@ internal static class TestSetup
     [ModuleInitializer]
     public static void Initialize()
     {
+        // Tests must never inherit a real shared directory from the machine running them.
+        Environment.SetEnvironmentVariable("HYPROXY_SYNC_ROLE", null);
+        Environment.SetEnvironmentVariable("HYPROXY_SYNC_DIRECTORY", null);
         PortListener.RetryInterval = PortListener.LookInterval = TimeSpan.FromMilliseconds(200);
         ServerHealth.RetryAfter = TimeSpan.FromSeconds(3);
     }

@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.AspNetCore.Http;
 using ReverseProxy.Access;
 using ReverseProxy.Proxying;
 using Yarp.ReverseProxy.Configuration;
@@ -16,6 +17,8 @@ namespace ReverseProxy.Config;
 public sealed class ActiveConfig
 {
     private readonly Dictionary<string, SiteConfig> _sites;
+    private readonly string _revision = Guid.NewGuid().ToString("N");
+    private const string RevisionKey = "revision";
 
     public ActiveConfig(ProxyConfig config)
     {
@@ -45,7 +48,46 @@ public sealed class ActiveConfig
          orderby pattern.Order, site.Path.Length descending
          select site).FirstOrDefault();
 
-    private static RouteConfig ToRoute(SiteConfig site, string host) => new()
+    // The route table and the store are published separately. Never combine an old route with new policies.
+    internal bool Owns(RouteConfig route) => route.Metadata?.GetValueOrDefault(RevisionKey) == _revision;
+
+    internal SiteConfig? SiteFor(string name, RequestPath path) =>
+        FindSite(name) is { } site && new PathPattern(site.Path).Matches(path.Lenient) ? site : null;
+
+    /// <summary>Apply the same path boundary and destination checks as the live proxy, without sending traffic.</summary>
+    internal (bool Allowed, string Message) PreviewAccess(IPAddress client, Uri url)
+    {
+        client = AddressRange.Normalize(client);
+        if (!AllowedClients.Contains(client))
+        {
+            return (false, $"{client} is not in the list of allowed addresses, so it can't connect at all.");
+        }
+
+        var path = RequestPath.From(PathString.FromUriComponent(url.AbsolutePath).Value ?? "/", url.AbsolutePath);
+        var match = MatchSite(url.Host, path.Literal);
+        if (match is null || SiteFor(match.Name, path) is not { } site)
+        {
+            return (false, $"No site is set up for {url.Host}{url.AbsolutePath}.");
+        }
+
+        var servers = site.Servers.Where(server => server.Enabled).Select(server => server.Address).ToArray();
+        if (servers.Length == 0)
+        {
+            return (false, $"All servers of the site \"{site.Name}\" are switched off.");
+        }
+
+        var (result, allowed) = Rules.CheckServers(client, site.Name, path, servers, static address => address);
+        if (!result.Allowed)
+        {
+            return (false, $"The rule \"{result.Rule}\" blocks it.");
+        }
+
+        var by = result.Rule is { } rule ? $"The rule \"{rule}\" allows it" : "No rule blocks it";
+        var which = allowed.Count == servers.Length ? "" : $", but only on {string.Join(" and ", allowed)}";
+        return (true, $"{by}{which}. It goes to the site \"{site.Name}\".");
+    }
+
+    private RouteConfig ToRoute(SiteConfig site, string host) => new()
     {
         RouteId = $"{site.Name} {host}",
         ClusterId = site.Name,
@@ -53,7 +95,7 @@ public sealed class ActiveConfig
         // path /api would beat app.example.com with the path /.
         Order = new HostPattern(host).Order,
         Match = new RouteMatch { Path = site.Path == "/" ? "/{**rest}" : site.Path + "/{**rest}" },
-        Metadata = new Dictionary<string, string> { [SiteHostPolicy.HostKey] = host },
+        Metadata = new Dictionary<string, string> { [SiteHostPolicy.HostKey] = host, [RevisionKey] = _revision },
         Transforms = site.StripPath ? [new Dictionary<string, string> { ["PathRemovePrefix"] = site.Path }] : null,
     };
 

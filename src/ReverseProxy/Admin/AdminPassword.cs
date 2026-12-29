@@ -6,14 +6,15 @@ using ReverseProxy.Hosting;
 namespace ReverseProxy.Admin;
 
 /// <summary>
-/// The password of the admin page. Only a salted hash is stored, in a file of its own, so config.json can be
-/// copied or shown to somebody without giving it away.
+/// The built-in admin password keeps its original file so the installer and set-password still work.
+/// Named accounts use the same password format, separate from config.json.
 /// </summary>
 public sealed class AdminPassword(AppPaths paths)
 {
     public const int MinLength = 12;
     private const int Iterations = 600_000;
     private const int HashBytes = 32;
+    internal AppPaths Paths => paths;
 
     /// <summary>Changes whenever the password does. Null when no password is set.</summary>
     public string? Stamp => Read()?.Hash;
@@ -24,29 +25,39 @@ public sealed class AdminPassword(AppPaths paths)
         ? $"Use at least {MinLength} characters."
         : password.Distinct().Count() < 5 ? "Use more different characters." : null;
 
-    public void Set(string password)
+    public void Set(string password) => Save(Create(password));
+
+    internal static Stored Create(string password)
     {
         var salt = RandomNumberGenerator.GetBytes(16);
-        var stored = new Stored(Iterations, Convert.ToBase64String(salt), Convert.ToBase64String(Hash(password, salt, Iterations)));
+        return new Stored(Iterations, Convert.ToBase64String(salt), Convert.ToBase64String(Hash(password, salt, Iterations)));
+    }
+
+    internal void Save(Stored stored)
+    {
         Directory.CreateDirectory(paths.Data);
         ConfigStore.WriteSafely(paths.Password, JsonSerializer.SerializeToUtf8Bytes(stored, ConfigJson.Options));
     }
 
-    public bool Verify(string password)
+    public bool Verify(string password) => Read() is { } stored && Verify(password, stored);
+
+    internal static bool Verify(string password, Stored stored)
     {
-        if (Read() is not { } stored)
+        try
+        {
+            var actual = Hash(password, Convert.FromBase64String(stored.Salt), stored.Iterations);
+            return CryptographicOperations.FixedTimeEquals(actual, Convert.FromBase64String(stored.Hash));
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
         {
             return false;
         }
-
-        var actual = Hash(password, Convert.FromBase64String(stored.Salt), stored.Iterations);
-        return CryptographicOperations.FixedTimeEquals(actual, Convert.FromBase64String(stored.Hash));
     }
 
     private static byte[] Hash(string password, byte[] salt, int iterations) =>
         Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, HashBytes);
 
-    private Stored? Read()
+    internal Stored? Read()
     {
         try
         {
@@ -58,5 +69,5 @@ public sealed class AdminPassword(AppPaths paths)
         }
     }
 
-    private sealed record Stored(int Iterations, string Salt, string Hash);
+    internal sealed record Stored(int Iterations, string Salt, string Hash);
 }

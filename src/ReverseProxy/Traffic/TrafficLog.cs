@@ -23,11 +23,17 @@ public sealed class TrafficLog : IAsyncDisposable
     private readonly long _maxFileBytes;
     private readonly Channel<TrafficRecord> _queue;
     private readonly Task _writing;
+    private readonly TaskCompletionSource _closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _deadline = new();
+    private readonly Lock _stopLock = new();
+    private Task? _shutdown;
 
     private StreamWriter? _file;
     private DateOnly _fileDay;
     private DateTimeOffset _lastCleanup = DateTimeOffset.MinValue;
     private long _dropped;
+    private long _writeFailures;
+    private long _discarded;
 
     public TrafficLog(AppPaths paths, ConfigStore store, TimeProvider time, ILogger<TrafficLog> log, long maxFileBytes = 50 * 1024 * 1024)
     {
@@ -44,19 +50,54 @@ public sealed class TrafficLog : IAsyncDisposable
     /// <summary>Lines left out since the start because the disk could not keep up.</summary>
     public long Dropped => Interlocked.Read(ref _dropped);
 
-    public void Add(TrafficRecord record)
+    /// <summary>Records from batches that failed before the writer confirmed a successful flush.</summary>
+    public long WriteFailures => Interlocked.Read(ref _writeFailures);
+
+    /// <summary>Records abandoned at shutdown when the log was unavailable or the deadline elapsed.</summary>
+    public long Discarded => Interlocked.Read(ref _discarded);
+
+    public void Add(TrafficRecord record) => Add(record, _store.Current.Config.Log.Enabled);
+
+    internal void Add(TrafficRecord record, bool enabled)
     {
-        if (_store.Current.Config.Log.Enabled)
+        if (enabled && !_queue.Writer.TryWrite(record))
         {
-            _queue.Writer.TryWrite(record);
+            Interlocked.Increment(ref _discarded);
         }
     }
 
-    /// <summary>Writes what is still waiting, then closes the file.</summary>
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => new(StopAsync(CancellationToken.None));
+
+    /// <summary>Drain healthy disks. A stalled writer must not keep a Windows service alive indefinitely.</summary>
+    internal Task StopAsync(CancellationToken cancellationToken)
+    {
+        lock (_stopLock)
+        {
+            return _shutdown ??= FinishAsync(cancellationToken);
+        }
+    }
+
+    private async Task FinishAsync(CancellationToken cancellationToken)
     {
         _queue.Writer.TryComplete();
-        await _writing;
+        _closing.TrySetResult();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            await _writing.WaitAsync(budget.Token);
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested)
+        {
+            // The writer owns the file. It closes it once any outstanding OS operation returns.
+            await _deadline.CancelAsync();
+            _log.LogWarning(AppEvents.TrafficLogFailed, "Traffic log shutdown timed out. Pending records may be missing.");
+        }
+
+        if (Discarded > 0)
+        {
+            _log.LogWarning(AppEvents.TrafficLogFailed, "{Discarded} traffic records discarded during shutdown.", Discarded);
+        }
     }
 
     internal static string Format(TrafficRecord record)
@@ -98,40 +139,70 @@ public sealed class TrafficLog : IAsyncDisposable
 
     private async Task WriteAsync()
     {
-        while (await _queue.Reader.WaitToReadAsync())
+        try
         {
-            try
+            while (await _queue.Reader.WaitToReadAsync(_deadline.Token))
             {
-                while (_queue.Reader.TryRead(out var record))
+                var pending = 0;
+                try
                 {
-                    OpenFileFor(record);
-                    await _file!.WriteLineAsync(Format(record));
+                    // Bound each batch so a steady stream still gets flushed and accounted for.
+                    while (pending < 1024 && !_deadline.IsCancellationRequested && _queue.Reader.TryRead(out var record))
+                    {
+                        pending++;
+                        OpenFileFor(record);
+                        await _file!.WriteLineAsync(Format(record).AsMemory(), _deadline.Token);
+                    }
+
+                    _deadline.Token.ThrowIfCancellationRequested();
+                    await _file!.FlushAsync(_deadline.Token);
+                    pending = 0;
+                    CleanUpNowAndThen();
+                    Problem = null;
+                }
+                catch (OperationCanceledException) when (_deadline.IsCancellationRequested)
+                {
+                    Interlocked.Add(ref _discarded, pending);
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Interlocked.Add(ref _writeFailures, pending);
+                    await CloseAsync();
+                    if (Problem is null)
+                    {
+                        _log.LogError(AppEvents.TrafficLogFailed, "The traffic log can't be written: {Problem}", ex.Message);
+                    }
+
+                    Problem = ex.Message;
+                    if (_closing.Task.IsCompleted)
+                    {
+                        break;
+                    }
+
+                    await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(1)), _closing.Task);
+                    continue;
                 }
 
-                await _file!.FlushAsync();
-                CleanUpNowAndThen();
-                Problem = null;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                await CloseAsync();
-                if (Problem is null)
+                if (!_queue.Reader.TryPeek(out _) && !_closing.Task.IsCompleted)
                 {
-                    _log.LogError(AppEvents.TrafficLogFailed, "The traffic log can't be written: {Problem}", ex.Message);
+                    await Task.WhenAny(Task.Delay(250), _closing.Task);
                 }
-
-                Problem = ex.Message;
-                await Task.Delay(TimeSpan.FromSeconds(1));
-            }
-
-            // Collect for a moment, so a busy proxy writes in blocks instead of line by line.
-            if (!_queue.Reader.Completion.IsCompleted)
-            {
-                await Task.WhenAny(Task.Delay(250), _queue.Reader.Completion);
             }
         }
+        catch (OperationCanceledException) when (_deadline.IsCancellationRequested)
+        {
+            // No batch in progress.
+        }
+        finally
+        {
+            while (_queue.Reader.TryRead(out _))
+            {
+                Interlocked.Increment(ref _discarded);
+            }
 
-        await CloseAsync();
+            await CloseAsync();
+        }
     }
 
     private void OpenFileFor(TrafficRecord record)

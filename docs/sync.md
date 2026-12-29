@@ -1,0 +1,39 @@
+# Sharing settings between HyProxy servers
+
+By default every server runs independently. To use one source of settings, designate one **publisher** and give each **follower** read-only access to the same folder. Run the same HyProxy release on each machine. Each server still needs its own installation, local data folder and TLS certificates.
+
+## Set up
+
+1. Create a dedicated shared folder that supports exclusive file handles and file replacement. Give the publisher permission to read, create, replace and delete files there. Give followers read access only. Use a UNC path accessible to the actual Windows service identities. Only trusted operators should have write access because the folder controls traffic on every follower.
+2. On the publisher, check the local configuration first. Set these two environment variables for the service process and restart it.
+
+   | Variable | Value |
+   | --- | --- |
+   | `HYPROXY_SYNC_ROLE` | `publisher` |
+   | `HYPROXY_SYNC_DIRECTORY` | An absolute folder path, for example `\\fileserver\HyProxy\production` |
+
+3. In the admin page, check **Settings** for synchronization errors. The publisher writes `hyproxy.settings.json` and keeps an exclusive handle on `hyproxy.publisher.lock`. The empty lock file may remain on disk when the publisher stops.
+4. On each follower, verify the local listen address and ports in `config.json`. Before first use, keep it out of the traffic pool until it has received the shared settings. Set the same directory and set `HYPROXY_SYNC_ROLE` to `follower`. Restart the service, confirm the status and verify the sites and rules before sending traffic.
+5. Make all shared changes on the publisher. To roll back across the group, restore a backup on the publisher. To return a machine to independent operation, remove both variables and restart with its last locally cached settings.
+
+For a foreground test in PowerShell, set the variables in the launching shell. Use a separate local data folder prepared for that instance.
+
+```powershell
+$env:HYPROXY_SYNC_ROLE = 'follower'
+$env:HYPROXY_SYNC_DIRECTORY = '\\fileserver\HyProxy\production'
+.\ReverseProxy.exe --data C:\HyProxyTest
+```
+
+Variables set in an interactive shell only affect programs launched from that shell. A missing variable or unknown role when synchronization is configured prevents startup.
+
+## What is shared
+
+The publisher writes a validated JSON export, including sites, server addresses, rules, the client allowlist, logging options and custom headers. Keep secrets out of custom headers and URLs. Admin accounts and passwords, keys, TLS certificates, logs, audit records and backup files stay local. Each follower substitutes its own `listen` section before validating and saving. For example, a follower must enable HTTPS if a shared site requires HTTPS redirection.
+
+Followers reject dashboard edits, imports and restores. To change a follower's local ports, stop the service, edit only `listen` in the local file and restart it. An active follower overwrites changes to its local file on the next successful synchronization.
+
+## Timing and recovery
+
+The publisher and followers check about every two seconds. Changes are eventually visible across the group. Check each follower's status after a change. If a file is unavailable or invalid, a follower continues with its last valid settings and retries. A stopped publisher leaves the latest file available. Successful reads alone do not prove that the publisher is running.
+
+This setup requires a single trusted publisher and a consistent shared filesystem. It has no automatic leader election, cross-machine transaction, stale-publisher detection or shared rate-limit counters. Stop the old publisher before designating a replacement and confirm the new publisher has the intended settings. Its local configuration will replace the shared file.

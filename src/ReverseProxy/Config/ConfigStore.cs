@@ -1,173 +1,19 @@
 using System.Security.Cryptography;
-using System.Text.Json;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using ReverseProxy.Hosting;
 
 namespace ReverseProxy.Config;
 
 /// <param name="Version">Identifies this exact content, so two people editing at once can't overwrite each other.</param>
-public sealed record ConfigSnapshot(ProxyConfig Config, string Version, ActiveConfig Active);
-
-/// <summary>
-/// Owns config.json. Changes made in the file by hand are picked up within a few seconds.
-/// If the file is damaged, the proxy keeps running with the last settings that worked.
-/// </summary>
-public sealed class ConfigStore : IDisposable
+public sealed record ConfigSnapshot(ProxyConfig Config, string Version, ActiveConfig Active)
 {
-    private const int BackupsToKeep = 20;
-    private static readonly TimeSpan LookInterval = TimeSpan.FromSeconds(2);
+    internal static ConfigSnapshot Create(ProxyConfig config) =>
+        new(config, Convert.ToHexStringLower(SHA256.HashData(ConfigJson.Write(config)))[..16], new ActiveConfig(config));
 
-    private readonly AppPaths _paths;
-    private readonly ILogger _log;
-    private readonly Lock _lock = new();
-    private readonly CancellationTokenSource _stopping = new();
-    private (DateTime Time, long Size) _seen;
-    private volatile ConfigSnapshot _current;
-
-    public ConfigStore(AppPaths paths, ILogger<ConfigStore> log)
-    {
-        _paths = paths;
-        _log = log;
-        Directory.CreateDirectory(paths.Data);
-        if (!File.Exists(paths.Config))
-        {
-            WriteSafely(paths.Config, ConfigJson.Write(new ProxyConfig()));
-        }
-
-        var stamp = Stamp();
-        if (TryLoad(paths.Config, out var snapshot, out var error))
-        {
-            _seen = stamp;
-            _current = snapshot;
-            RememberAsGood(snapshot);
-        }
-        else
-        {
-            FileError = error;
-            var haveLastGood = TryLoad(paths.LastGoodConfig, out var lastGood, out _);
-            _current = haveLastGood ? lastGood : Snapshot(new ProxyConfig());
-            _log.LogError(AppEvents.ConfigInvalid, "{File} can't be used: {Problem} Running with {Fallback}.", paths.Config, error,
-                haveLastGood ? "the last settings that worked" : "empty settings");
-        }
-    }
-
-    public ConfigSnapshot Current => _current;
-
-    /// <summary>Why the file on disk is not in use, or null when it is.</summary>
-    public string? FileError { get; private set; }
-
-    /// <summary>Raised after <see cref="Current"/> has changed.</summary>
-    public event Action<ConfigSnapshot>? Changed;
-
-    /// <summary>Checks, saves and applies a new config. Nothing changes if there are problems.</summary>
-    /// <param name="basedOn">The version the edit started from.</param>
-    public SaveResult Save(ProxyConfig config, string basedOn)
-    {
-        ConfigSnapshot before, after;
-        lock (_lock)
-        {
-            before = _current;
-            if (basedOn != before.Version)
-            {
-                return new SaveResult(before, Outdated: true, []);
-            }
-
-            var (tidy, problems) = ConfigCheck.Run(config);
-            if (problems.Count > 0)
-            {
-                return new SaveResult(before, Outdated: false, problems);
-            }
-
-            after = Snapshot(tidy);
-            BackUpCurrentFile();
-            WriteSafely(_paths.Config, ConfigJson.Write(tidy));
-            _seen = Stamp();
-            FileError = null;
-            RememberAsGood(after);
-            _current = after;
-        }
-
-        Announce(before, after, "in the admin page");
-        return new SaveResult(after, Outdated: false, []);
-    }
-
-    /// <summary>Watches the file until the store is disposed.</summary>
-    public async Task WatchAsync()
-    {
-        using var timer = new PeriodicTimer(LookInterval);
-        try
-        {
-            while (await timer.WaitForNextTickAsync(_stopping.Token))
-            {
-                LookForChanges();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Stopping.
-        }
-    }
-
-    internal void LookForChanges()
-    {
-        ConfigSnapshot before, after;
-        lock (_lock)
-        {
-            var stamp = Stamp();
-            if (stamp == _seen)
-            {
-                return;
-            }
-
-            if (!TryLoad(_paths.Config, out after, out var error))
-            {
-                // Look again next time even if the file stays the same: maybe another program is only using it at the moment.
-                if (error != FileError)
-                {
-                    FileError = error;
-                    _log.LogError(AppEvents.ConfigInvalid, "The change to {File} was not applied: {Problem}", _paths.Config, error);
-                }
-
-                return;
-            }
-
-            _seen = stamp;
-            FileError = null;
-            before = _current;
-            if (after.Version == before.Version)
-            {
-                return;
-            }
-
-            RememberAsGood(after);
-            _current = after;
-        }
-
-        Announce(before, after, "in config.json");
-    }
-
-    public void Dispose() => _stopping.Cancel();
-
-    private void Announce(ConfigSnapshot before, ConfigSnapshot after, string where)
-    {
-        _log.LogInformation(AppEvents.ConfigChanged, "Settings changed {Where}: {Changes}.", where, Describe(before.Config, after.Config));
-        Changed?.Invoke(after);
-    }
-
-    private bool TryLoad(string file, out ConfigSnapshot snapshot, out string error)
+    internal static bool TryRead(byte[] bytes, out ConfigSnapshot snapshot, out string error)
     {
         snapshot = null!;
-        byte[] bytes;
-        try
-        {
-            bytes = WhenFree(() => File.ReadAllBytes(file));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            error = ex.Message;
-            return false;
-        }
-
         if (!ConfigJson.TryRead(bytes, out var config, out error))
         {
             return false;
@@ -180,130 +26,325 @@ public sealed class ConfigStore : IDisposable
             return false;
         }
 
-        snapshot = Snapshot(tidy);
+        snapshot = Create(tidy);
         return true;
     }
+}
 
-    private static ConfigSnapshot Snapshot(ProxyConfig config) =>
-        new(config, Convert.ToHexStringLower(SHA256.HashData(ConfigJson.Write(config)))[..16], new ActiveConfig(config));
+/// <summary>Serializes changes from the admin page, local edits and optional synchronization.</summary>
+public sealed class ConfigStore : IDisposable
+{
+    private readonly ILogger _log;
+    private readonly ConfigFile _file;
+    private readonly ConfigHistory _history;
+    private readonly ConfigPublisher _publisher;
+    private readonly ConfigSync _sync;
+    private readonly Lock _lock = new();
+    private readonly CancellationTokenSource _stopping = new();
+    private byte[]? _seen;
+    private byte[]? _lastShared;
+    private volatile ConfigSnapshot _current;
+    private volatile string? _fileError;
 
-    private void RememberAsGood(ConfigSnapshot snapshot)
+    public ConfigStore(AppPaths paths, ILogger<ConfigStore> log)
+        : this(paths, log, new ConfigSync(Environment.GetEnvironmentVariable("HYPROXY_SYNC_ROLE"),
+            Environment.GetEnvironmentVariable("HYPROXY_SYNC_DIRECTORY"), log))
     {
+    }
+
+    internal ConfigStore(AppPaths paths, ILogger<ConfigStore> log, ConfigSync sync)
+    {
+        _log = log;
+        _file = new ConfigFile(paths, log);
+        _history = new ConfigHistory(paths);
+        _publisher = new ConfigPublisher(log);
+        _sync = sync;
+        Directory.CreateDirectory(paths.Data);
+        if (!File.Exists(paths.Config))
+        {
+            WriteSafely(paths.Config, ConfigJson.Write(new ProxyConfig()));
+        }
+
+        string error;
         try
         {
-            WriteSafely(_paths.LastGoodConfig, ConfigJson.Write(snapshot.Config));
+            _seen = _file.Read();
+            if (ConfigSnapshot.TryRead(_seen ?? [], out var snapshot, out error))
+            {
+                _current = snapshot;
+                _file.RememberAsGood(snapshot.Config);
+                return;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _log.LogWarning("The safety copy {File} could not be written: {Problem}", _paths.LastGoodConfig, ex.Message);
+            error = ex.Message;
+        }
+
+        _fileError = error;
+        var lastGood = _file.LastGood();
+        _current = lastGood ?? ConfigSnapshot.Create(new ProxyConfig());
+        _log.LogError(AppEvents.ConfigInvalid, "{File} can't be used: {Problem} Running with {Fallback}.", paths.Config, error,
+            lastGood is null ? "empty settings" : "the last settings that worked");
+    }
+
+    public ConfigSnapshot Current => _current;
+    public string? FileError => _fileError;
+    public ConfigSyncStatus SyncStatus => _sync.Status;
+
+    /// <summary>Delivered outside the writer lock, in commit order.</summary>
+    public event Action<ConfigSnapshot>? Changed
+    {
+        add => _publisher.Changed += value;
+        remove => _publisher.Changed -= value;
+    }
+
+    public byte[] Export() => ConfigJson.Write(Current.Config);
+
+    public IReadOnlyList<ConfigBackup> History()
+    {
+        lock (_lock)
+        {
+            return _history.List();
         }
     }
 
-    private void BackUpCurrentFile()
+    public SaveResult Restore(string id, string basedOn)
     {
-        if (!File.Exists(_paths.Config))
+        byte[]? bytes;
+        lock (_lock)
+        {
+            bytes = _history.Read(id);
+        }
+
+        return bytes is null
+            ? Problem("id", "This backup is no longer available.")
+            : SaveJson(bytes, basedOn, "by restoring a backup");
+    }
+
+    public SaveResult Import(string json, string basedOn) => string.IsNullOrWhiteSpace(json)
+        ? Problem("config", "Choose a file containing proxy settings.")
+        : SaveJson(Encoding.UTF8.GetBytes(json), basedOn, "by importing a file");
+
+    private SaveResult SaveJson(byte[] bytes, string basedOn, string where) =>
+        ConfigJson.TryRead(bytes, out var config, out var error)
+            ? Save(config, basedOn, where)
+            : Problem("config", error);
+
+    private SaveResult Problem(string field, string message) => new(Current, false, [new ConfigProblem(field, message)]);
+
+    public SaveResult Save(ProxyConfig config, string basedOn) => Save(config, basedOn, "in the admin page");
+
+    private SaveResult Save(ProxyConfig config, string basedOn, string where)
+    {
+        if (_sync.IsFollower)
+        {
+            return Problem("config", "This proxy follows shared settings. Make the change on the publisher.");
+        }
+
+        try
+        {
+            lock (_lock)
+            {
+                // Reconcile before checking the version, even if the next poll is a moment away.
+                Reconcile(_file.Read());
+                if (basedOn != _current.Version)
+                {
+                    return new SaveResult(_current, Outdated: true, []);
+                }
+
+                var (tidy, problems) = ConfigCheck.Run(config);
+                if (problems.Count > 0)
+                {
+                    return new SaveResult(_current, Outdated: false, problems);
+                }
+
+                var after = ConfigSnapshot.Create(tidy);
+                if (!Write(after, where))
+                {
+                    Reconcile(_file.Read());
+                    return new SaveResult(_current, Outdated: true, []);
+                }
+
+                return new SaveResult(after, Outdated: false, []);
+            }
+        }
+        finally
+        {
+            _publisher.Deliver();
+        }
+    }
+
+    private bool Write(ConfigSnapshot after, string where)
+    {
+        var bytes = ConfigJson.Write(after.Config);
+        if (_seen is not null)
+        {
+            _history.Add(_seen);
+        }
+
+        if (!_file.Replace(_seen, bytes))
+        {
+            return false;
+        }
+
+        _seen = bytes;
+        _fileError = null;
+        Commit(after, where);
+        return true;
+    }
+
+    private void Commit(ConfigSnapshot after, string where)
+    {
+        var before = _current;
+        _file.RememberAsGood(after.Config);
+        _current = after;
+        _publisher.Enqueue(before, after, where);
+    }
+
+    internal void LookForChanges()
+    {
+        if (_sync.IsFollower)
         {
             return;
         }
 
-        Directory.CreateDirectory(_paths.Backups);
-        var backup = Path.Combine(_paths.Backups, $"config-{DateTime.Now:yyyyMMdd-HHmmss-fff}.json");
-        WhenFree(() => File.Copy(_paths.Config, backup, overwrite: true));
-        foreach (var old in Directory.GetFiles(_paths.Backups, "config-*.json").OrderDescending().Skip(BackupsToKeep))
-        {
-            File.Delete(old);
-        }
-    }
-
-    /// <summary>Writes to a temporary file first, so a crash or full disk can't leave half a config behind.</summary>
-    internal static void WriteSafely(string file, byte[] content)
-    {
-        var temporary = file + ".new";
-        using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write))
-        {
-            stream.Write(content);
-            stream.Flush(flushToDisk: true);
-        }
-
-        WhenFree(() => File.Move(temporary, file, overwrite: true));
-    }
-
-    /// <summary>
-    /// Tries again for half a second if the file can't be accessed. On Windows, virus scanners, backup programs
-    /// and editors can lock a file for a moment.
-    /// </summary>
-    internal static T WhenFree<T>(Func<T> access)
-    {
-        for (var attempt = 1; ; attempt++)
+        lock (_lock)
         {
             try
             {
-                return access();
+                Reconcile(_file.Read());
             }
-            catch (Exception ex) when (attempt < 10 && ex is UnauthorizedAccessException or IOException and not (FileNotFoundException or DirectoryNotFoundException))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                Thread.Sleep(50);
+                ReportError(ex.Message);
             }
+        }
+
+        _publisher.Deliver();
+    }
+
+    private void Reconcile(byte[]? bytes)
+    {
+        if (bytes is null)
+        {
+            _seen = null;
+            ReportError("The settings file does not exist.");
+            return;
+        }
+
+        if (_fileError is null && bytes.AsSpan().SequenceEqual(_seen))
+        {
+            return;
+        }
+
+        if (!ConfigSnapshot.TryRead(bytes, out var snapshot, out var error))
+        {
+            _seen = bytes;
+            ReportError(error);
+            return;
+        }
+
+        if (snapshot.Version != _current.Version)
+        {
+            _history.Add(ConfigJson.Write(_current.Config));
+            Commit(snapshot, "in config.json");
+        }
+
+        _seen = bytes;
+        _fileError = null;
+    }
+
+    private void ReportError(string error)
+    {
+        if (_fileError != error)
+        {
+            _fileError = error;
+            _log.LogError(AppEvents.ConfigInvalid, "The change to config.json was not applied: {Problem}", error);
         }
     }
 
-    private static void WhenFree(Action access) => WhenFree(() =>
+    internal bool ApplyShared(byte[] bytes)
     {
-        access();
+        lock (_lock)
+        {
+            if (!_sync.IsFollower || _stopping.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            var local = _file.Read();
+            if (_lastShared is not null && bytes.AsSpan().SequenceEqual(_lastShared)
+                && local is not null && local.AsSpan().SequenceEqual(_seen))
+            {
+                return true;
+            }
+
+            if (!ConfigJson.TryRead(bytes, out var config, out _))
+            {
+                return false;
+            }
+
+            var (tidy, problems) = ConfigCheck.Run(config with { Listen = _current.Config.Listen });
+            if (problems.Count != 0)
+            {
+                return false;
+            }
+
+            var after = ConfigSnapshot.Create(tidy);
+            _lastShared = null;
+            _seen = local;
+            if (after.Version != _current.Version || !ConfigJson.Write(tidy).AsSpan().SequenceEqual(local))
+            {
+                if (!Write(after, "by synchronization"))
+                {
+                    return false;
+                }
+            }
+
+            _lastShared = bytes;
+            _fileError = null;
+        }
+
+        _publisher.Deliver();
         return true;
-    });
-
-    private (DateTime, long) Stamp()
-    {
-        var info = new FileInfo(_paths.Config);
-        return info.Exists ? (info.LastWriteTimeUtc, info.Length) : default;
     }
 
-    /// <summary>A short summary for the event log, such as: site "Intranet" changed, rule "Block admin" added.</summary>
-    private static string Describe(ProxyConfig before, ProxyConfig after)
+    public async Task WatchAsync()
     {
-        var changes = new List<string>();
-        Compare("site", before.Sites, after.Sites, site => site.Name);
-        Compare("rule", before.Rules, after.Rules, rule => rule.Name);
-        if (!SameJson(before.AllowedClients, after.AllowedClients))
+        var token = _stopping.Token;
+        var local = _sync.IsFollower ? Task.CompletedTask : ConfigWatcher.RunAsync(LookForChanges, token);
+        if (_sync.Enabled)
         {
-            var added = after.AllowedClients.Except(before.AllowedClients).Select(entry => $"+{entry}");
-            var removed = before.AllowedClients.Except(after.AllowedClients).Select(entry => $"-{entry}");
-            changes.Add($"allowed addresses {string.Join(" ", added.Concat(removed))}".TrimEnd());
-        }
-
-        if (before.Listen != after.Listen)
-        {
-            changes.Add("ports");
-        }
-
-        if (before.Log != after.Log)
-        {
-            changes.Add("logging");
-        }
-
-        return changes.Count > 0 ? string.Join(", ", changes) : "order only";
-
-        void Compare<T>(string kind, IReadOnlyList<T> old, IReadOnlyList<T> now, Func<T, string> name)
-        {
-            foreach (var item in now)
+            // Disconnecting a network drive can block file operations past the service shutdown deadline.
+            var worker = Task.Run(async () =>
             {
-                var match = old.FirstOrDefault(other => name(other) == name(item));
-                if (match is null)
+                using (_sync)
                 {
-                    changes.Add($"{kind} \"{name(item)}\" added");
+                    _sync.Check(this, token);
+                    await ConfigWatcher.RunAsync(() => _sync.Check(this, token), token);
                 }
-                else if (!SameJson(match, item))
-                {
-                    changes.Add($"{kind} \"{name(item)}\" changed");
-                }
+            }, CancellationToken.None);
+            try
+            {
+                await worker.WaitAsync(token);
             }
-
-            changes.AddRange(old.Where(item => now.All(other => name(other) != name(item))).Select(item => $"{kind} \"{name(item)}\" removed"));
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Let the worker close its lease before returning. A stalled share can finish later.
+                await Task.WhenAny(worker, Task.Delay(TimeSpan.FromSeconds(1)));
+            }
         }
 
-        static bool SameJson<T>(T a, T b) => JsonSerializer.Serialize(a, ConfigJson.Options) == JsonSerializer.Serialize(b, ConfigJson.Options);
+        await local;
     }
+
+    public void Dispose() => _stopping.Cancel();
+
+    // Kept for the existing command-line and password file callers.
+    internal static void WriteSafely(string file, byte[] content) => ConfigFile.WriteSafely(file, content);
+
+    internal static T WhenFree<T>(Func<T> access) => ConfigFile.WhenFree(access);
 }
 
 /// <param name="Current">The config in use after the call.</param>

@@ -1,18 +1,31 @@
 // Ports, the traffic log and the password of this page.
 import { h, fill, icon, drawWhenChanged } from './dom.js';
 import { busy, Form, number, toast } from './form.js';
-import { call, useKey } from './api.js';
+import { call, currentName, useKey } from './api.js';
 import { remember, save, state } from './state.js';
+
+import { configHistory } from './history.js';
 
 export const title = 'Settings';
 
 export function open(page) {
   const ports = h('div', { class: 'stack' });
-  fill(page, h('header', {}, h('h1', {}, title)), portForm(ports), logForm(), passwordForm(), about());
+  const sync = h('p', { role: 'status' });
+  fill(page, h('header', {}, h('h1', {}, title)), portForm(ports), logForm(), passwordForm(), about(), configHistory(sync));
 
   const drawPorts = drawWhenChanged(items => fill(ports, items.map(port => h('div', { class: 'answer' },
     icon(port.problem !== null ? 'error' : port.warning !== null ? 'warning' : port.open === null ? 'off' : 'ok'), h('span', {}, `${port.name}: ${portState(port)}`)))));
-  return () => drawPorts(state.live.ports);
+  return () => {
+    drawPorts(state.live.ports);
+    const { role, problem } = state.live.sync;
+    const labels = {
+      standalone: 'This server manages its own settings.',
+      publisher: 'Publisher. Other servers use these settings with their own listeners.',
+      follower: 'Read-only follower. Change shared settings on the publisher.',
+    };
+    sync.textContent = [labels[role], problem].filter(Boolean).join(' ');
+    sync.className = problem ? 'problem' : 'quiet-text';
+  };
 }
 
 function portState({ open, problem, warning }) {
@@ -86,7 +99,7 @@ function passwordForm() {
   const wanted = field('new-password', 12);
   const repeated = field('new-password');
   const button = h('button', { class: 'primary' }, 'Change password');
-  return h('section', {}, h('h2', {}, 'Password of this page'), h('form', {
+  return h('section', {}, h('h2', {}, `Password for ${currentName()}`), h('form', {
     class: 'fields',
     onsubmit: event => {
       event.preventDefault();
@@ -99,11 +112,11 @@ function passwordForm() {
       busy(button, () => call('POST', '/api/password', { current: current.value, new: wanted.value })).then(({ key }) => {
         useKey(key);
         event.target.reset();
-        toast('The password was changed. Everybody else has been signed out.');
+        toast('Your password was changed. Your other sessions have ended.');
       }, error => form.showError(error));
     },
   },
-    h('input', { type: 'text', autocomplete: 'username', value: 'admin', hidden: true }), // Lets password managers file it under a name.
+    h('input', { type: 'text', autocomplete: 'username', value: currentName(), hidden: true }),
     h('div', { class: 'side-by-side' },
       form.field('current', 'Current password', current),
       form.field('new', 'New password', wanted, 'At least 12 characters'),
@@ -113,6 +126,6 @@ function passwordForm() {
 
 function about() {
   return h('section', {}, h('h2', {}, 'Settings file'),
-    h('p', { class: 'quiet-text' }, 'Everything except the password is in ', h('code', {}, state.live.configFile),
+    h('p', { class: 'quiet-text' }, 'Site, access, port and log settings are in ', h('code', {}, state.live.configFile),
       '. You can also edit that file by hand: the proxy notices within a few seconds. Before every change made here, a copy is kept in the folder "backups" next to it.'));
 }

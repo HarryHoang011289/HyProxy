@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.NetworkInformation;
-using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ReverseProxy.Config;
@@ -41,6 +40,8 @@ public class AdminPageTests
         Assert.True((bool)(await GetAsync(browser, "/api/hello"))["passwordSet"]!);
         (HttpMethod Method, string Path)[] calls =
         [
+            (HttpMethod.Get, "/api/config/history"), (HttpMethod.Get, "/api/config/export"),
+            (HttpMethod.Post, "/api/config/import"), (HttpMethod.Post, "/api/config/restore"),
             (HttpMethod.Get, "/api/live"), (HttpMethod.Get, "/api/events"), (HttpMethod.Get, "/api/config"), (HttpMethod.Put, "/api/config"),
             (HttpMethod.Get, "/api/certificates"), (HttpMethod.Post, "/api/password"), (HttpMethod.Post, "/api/test-server"),
             (HttpMethod.Post, "/api/test-access"), (HttpMethod.Post, "/api/sign-out"), (HttpMethod.Get, "/API/Live"), (HttpMethod.Get, "/api/unknown"),
@@ -92,19 +93,12 @@ public class AdminPageTests
     public async Task It_can_only_be_reached_from_the_server_itself()
     {
         await using var proxy = await TestProxy.StartAsync(TestProxy.Config() with { AllowedClients = ["0.0.0.0/0"] });
-        var ownAddresses = NetworkInterface.GetAllNetworkInterfaces().SelectMany(card => card.GetIPProperties().UnicastAddresses)
-            .Select(address => address.Address).Where(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address)).ToList();
-        Assert.SkipWhen(ownAddresses.Count == 0, "This computer has no network.");
-        foreach (var address in ownAddresses)
-        {
-            using var client = new TcpClient();
-            var error = await Assert.ThrowsAnyAsync<SocketException>(() => client.ConnectAsync(address, proxy.AdminPort, Token).AsTask());
-            Assert.Equal(SocketError.ConnectionRefused, error.SocketErrorCode);
-
-            // The proxy itself does listen there.
-            using var visitor = new TcpClient();
-            await visitor.ConnectAsync(address, proxy.HttpPort, Token);
-        }
+        // Check the actual bindings. Firewalls and virtual adapters can silently drop a connect attempt.
+        var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+        var admin = listeners.Where(endpoint => endpoint.Port == proxy.AdminPort).ToList();
+        Assert.Contains(admin, endpoint => endpoint.Address.Equals(IPAddress.Loopback));
+        Assert.All(admin, endpoint => Assert.True(IPAddress.IsLoopback(endpoint.Address), endpoint.ToString()));
+        Assert.Contains(listeners, endpoint => endpoint.Port == proxy.HttpPort && !IPAddress.IsLoopback(endpoint.Address));
 
         // Nor through the proxy's own ports.
         using var browser = proxy.Client();
@@ -140,6 +134,32 @@ public class AdminPageTests
         using var again = new HttpRequestMessage(HttpMethod.Get, "/") { Headers = { IfNoneMatch = { response.Headers.ETag! } } };
         Assert.Equal(HttpStatusCode.NotModified, (await browser.SendAsync(again, Token)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await browser.GetAsync("/config.json", Token)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Export_import_and_restore_require_a_current_version()
+    {
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config());
+        using var browser = await SignInAsync(proxy);
+        var before = await GetAsync(browser, "/api/config");
+        var version = (string?)before["version"];
+        var exported = await GetAsync(browser, "/api/config/export");
+        Assert.True(JsonNode.DeepEquals(before["config"], exported));
+        exported["log"]!["keepDays"] = 7;
+        var body = new { json = exported.ToJsonString(), basedOn = version };
+        var imported = await PostAsync(browser, "/api/config/import", body);
+        Assert.Equal(7, proxy.Server.Store.Current.Config.Log.KeepDays);
+        using var conflict = await browser.PostAsJsonAsync("/api/config/import", body, Token);
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        var history = await GetAsync(browser, "/api/config/history");
+        var id = (string?)Assert.Single(history.AsArray())!["id"];
+        using var stale = await browser.PostAsJsonAsync("/api/config/restore", new { id, basedOn = version }, Token);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var restored = await PostAsync(browser, "/api/config/restore", new { id, basedOn = (string?)imported["version"] });
+        Assert.True(JsonNode.DeepEquals(before, restored));
+        var live = await GetAsync(browser, "/api/live");
+        Assert.Equal("standalone", (string?)live["sync"]!["role"]);
+        Assert.Equal(96, live["metrics"]!["day"]!["counts"]!.AsArray().Count);
     }
 
     [Fact]

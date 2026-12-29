@@ -66,6 +66,8 @@ public class AccessTests
             Rules = [new() { Name = "No admin", Paths = ["/admin"] }],
         });
         Assert.StartsWith($"HTTP/1.1 {status} ", await RawHttp.SendAsync(proxy.HttpPort, $"GET {path} HTTP/1.1\r\nHost: {Host}\r\nConnection: close\r\n\r\n"));
+        var preview = proxy.Server.Store.Current.Active.PreviewAccess(IPAddress.Loopback, new Uri(proxy.Url(Host, path)));
+        Assert.Equal(status == 200, preview.Allowed);
         Assert.Equal(status == 200 ? 1 : 0, backend.Requests.Count);
         if (status == 403)
         {

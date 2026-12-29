@@ -1,0 +1,83 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using ReverseProxy.Config;
+using ReverseProxy.Hosting;
+
+namespace ReverseProxy.Admin;
+
+/// <summary>The most recent admin actions, kept across restarts. Never records request bodies or session keys.</summary>
+internal sealed class AdminAudit(AppPaths paths, TimeProvider time, ILogger<AdminAudit> log)
+{
+    private const int Limit = 200;
+    private readonly string _file = Path.Combine(paths.Data, "admin-audit.json");
+    private readonly Lock _lock = new();
+    private Entry[]? _latest;
+    private bool _failed;
+
+    public Snapshot History()
+    {
+        lock (_lock)
+        {
+            return new Snapshot(Load(), _failed ? "The audit file could not be read or written. History may be incomplete." : null);
+        }
+    }
+
+    public void Record(string name, string action)
+    {
+        lock (_lock)
+        {
+            Entry[] items = [new Entry(time.GetUtcNow(), name, action), .. Load().Take(Limit - 1)];
+            if (_latest is null)
+            {
+                return; // Do not replace an unreadable file with an empty history.
+            }
+
+            _latest = items;
+            try
+            {
+                ConfigStore.WriteSafely(_file, JsonSerializer.SerializeToUtf8Bytes(items, ConfigJson.Options));
+                _failed = false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Report(ex);
+            }
+        }
+    }
+
+    private Entry[] Load()
+    {
+        if (_latest is not null)
+        {
+            return _latest;
+        }
+
+        try
+        {
+            var bytes = ConfigStore.WhenFree(() => File.ReadAllBytes(_file));
+            return _latest = JsonSerializer.Deserialize<Entry[]>(bytes, ConfigJson.Options) ?? throw new JsonException();
+        }
+        catch (FileNotFoundException)
+        {
+            return _latest = [];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            Report(ex);
+            return [];
+        }
+    }
+
+    private void Report(Exception ex)
+    {
+        if (!_failed)
+        {
+            log.LogError("Could not read or write admin audit history. {Problem}", ex.Message);
+        }
+
+        _failed = true;
+    }
+
+    internal sealed record Entry(DateTimeOffset Time, string Name, string Action);
+    internal sealed record Snapshot(IReadOnlyList<Entry> Items, string? Problem);
+}
