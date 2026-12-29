@@ -30,7 +30,10 @@ export async function refresh() {
   }
 
   if (live.version !== state.version) {
-    Object.assign(state, await call('GET', '/api/config'));
+    const expected = state.version;
+    const fresh = await call('GET', '/api/config');
+    // A completed save wins over an older poll still in flight.
+    if (state.version === expected) Object.assign(state, fresh);
   }
 
   state.live = live;

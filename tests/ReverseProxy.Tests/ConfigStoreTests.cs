@@ -109,26 +109,37 @@ public sealed class ConfigStoreTests : IDisposable
     {
         using var store = Open();
         Edit("""{ "allowedClients": ["10.0.0.0/8"] }""");
-        using (HoldForAMoment(FileShare.None))
-        {
-            store.LookForChanges();
-        }
-
+        WhileScannerHoldsFile(FileShare.None, store.LookForChanges);
         Assert.Equal(["10.0.0.0/8"], store.Current.Config.AllowedClients);
 
         // Windows refuses to replace a file that somebody is reading. Linux doesn't mind.
-        using (HoldForAMoment(FileShare.Read))
-        {
-            store.Save(store.Current.Config with { Sites = [Site] }, store.Current.Version);
-        }
+        WhileScannerHoldsFile(FileShare.Read, () =>
+            store.Save(store.Current.Config with { Sites = [Site] }, store.Current.Version));
 
         Assert.Single(store.Current.Config.Sites);
         Assert.DoesNotContain(_events.Latest, item => item.Level != "info");
 
-        Timer HoldForAMoment(FileShare share)
+        void WhileScannerHoldsFile(FileShare share, Action access)
         {
-            var scanner = new FileStream(_folder.Paths.Config, FileMode.Open, FileAccess.Read, share);
-            return new Timer(_ => scanner.Dispose(), null, 150, Timeout.Infinite);
+            // A pool timer can be starved by parallel integration tests and outlive the retry window.
+            using var scanner = new FileStream(_folder.Paths.Config, FileMode.Open, FileAccess.Read, share);
+            using var ready = new ManualResetEventSlim();
+            var release = new Thread(() =>
+            {
+                ready.Set();
+                Thread.Sleep(100);
+                scanner.Dispose();
+            });
+            release.Start();
+            try
+            {
+                ready.Wait(TestContext.Current.CancellationToken);
+                access();
+            }
+            finally
+            {
+                release.Join();
+            }
         }
     }
 

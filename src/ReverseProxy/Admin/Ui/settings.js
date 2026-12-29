@@ -3,7 +3,6 @@ import { h, fill, icon, drawWhenChanged } from './dom.js';
 import { busy, Form, number, toast } from './form.js';
 import { call, currentName, useKey } from './api.js';
 import { remember, save, state } from './state.js';
-
 import { configHistory } from './history.js';
 
 export const title = 'Settings';

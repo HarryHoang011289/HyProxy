@@ -63,7 +63,16 @@ if (Test-Path $ProgramFolder) {
         }
     }
 
+    $guide = Join-Path $ProgramFolder 'docs\sync.md'
+    if (Test-Path -LiteralPath $guide -PathType Leaf) {
+        Remove-Item -LiteralPath $guide -Force
+    }
+
     try {
+        $docs = Join-Path $ProgramFolder 'docs'
+        if (Test-Path -LiteralPath $docs -PathType Container) {
+            [System.IO.Directory]::Delete($docs)
+        }
         [System.IO.Directory]::Delete($ProgramFolder) # Unlike Remove-Item, never deletes other files.
     }
     catch {

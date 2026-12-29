@@ -3,7 +3,6 @@ import { h, fill, icon, iconButton, count, drawWhenChanged, formatDay } from './
 import { ask, busy, lines, number, openEditor, readLines, select, toast } from './form.js';
 import { call } from './api.js';
 import { remember, save, state } from './state.js';
-
 import { changeSite, parseHeaders } from './site-edit.js';
 
 const balancing = {
@@ -203,6 +202,7 @@ function edit(index) {
         strict.field)),
     ];
   }, async () => {
+    if (!isSame()) throw new Error('Sites or rules changed. Reopen this site before saving.');
     const edited = read();
     const original = originals();
     const apply = config => changeSite(config, index, edited, original);

@@ -345,8 +345,9 @@ Write-Host "Installing to $ProgramFolder..."
 New-Item $ProgramFolder -ItemType Directory -Force | Out-Null
 Copy-Item $NewExe $IncomingExe -Force
 Unblock-File $IncomingExe
-foreach ($file in 'uninstall.ps1', 'renew-certificate.ps1', 'README.md') {
-    Copy-Item (Join-Path $PSScriptRoot $file) $ProgramFolder -Force
+New-Item (Join-Path $ProgramFolder 'docs') -ItemType Directory -Force | Out-Null
+foreach ($file in 'uninstall.ps1', 'renew-certificate.ps1', 'README.md', 'docs\sync.md') {
+    Copy-Item (Join-Path $PSScriptRoot $file) (Join-Path $ProgramFolder $file) -Force
     Unblock-File (Join-Path $ProgramFolder $file)
 }
 

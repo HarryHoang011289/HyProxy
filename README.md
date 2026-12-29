@@ -239,7 +239,8 @@ dotnet publish src/ReverseProxy -c Release -r win-x64 -o dist/ReverseProxy
 ```
 
 ```powershell
-Copy-Item scripts/*.ps1, README.md, docs/sync.md dist/ReverseProxy
+Copy-Item scripts/*.ps1, README.md dist/ReverseProxy
+Copy-Item docs dist/ReverseProxy -Recurse -Force
 ```
 
 `dist/ReverseProxy` then has everything `install.ps1` needs. The version number is in `Directory.Build.props`.
