@@ -43,3 +43,44 @@ test('headers preserve punctuation and reject duplicate names', () => {
   assert.throws(() => parseHeaders('X-Test: one\nx-test: two'));
   assert.throws(() => parseHeaders('bad line'));
 });
+
+globalThis.sessionStorage = { getItem: () => null };
+const { state, remember, save, replaceConfig, refresh } = await import('../../src/ReverseProxy/Admin/Ui/state.js');
+
+test('a conflicting rule edit cancels the retry of a site deletion', async t => {
+  Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+  const fresh = setup();
+  fresh.rules[0].action = 'allow';
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (path, { method }) => {
+    calls.push(method);
+    return method === 'PUT' ? Response.json({}, { status: 409 }) : Response.json({ version: 'new', config: fresh });
+  });
+  await assert.rejects(save(config => changeSite(config, 0, null), remember(config => [config.sites, config.rules])), { status: 409 });
+  assert.deepEqual(calls, ['PUT', 'GET']);
+  assert.deepEqual(state.config, fresh);
+});
+
+test('a stale full restore is never retried', async t => {
+  const send = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 409 }));
+  await assert.rejects(replaceConfig('restore', { id: 'backup' }, 'old'), { status: 409 });
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('a delayed poll cannot overwrite a completed save', async t => {
+  Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+  const reading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async path => {
+    if (path.startsWith('/api/live')) return Response.json({ version: 'polled', requests: [] });
+    reading.resolve();
+    await release.promise;
+    return Response.json({ version: 'polled', config: setup() });
+  });
+  const waiting = refresh();
+  await reading.promise;
+  state.version = 'saved';
+  release.resolve();
+  await waiting;
+  assert.equal(state.version, 'saved');
+});

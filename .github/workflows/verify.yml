@@ -29,7 +29,8 @@ jobs:
       - run: dotnet publish src/ReverseProxy -c Release -r win-x64 -o dist/ReverseProxy
       - name: Check Windows release
         run: |
-          Copy-Item scripts/*.ps1, README.md, docs/sync.md dist/ReverseProxy
+          Copy-Item scripts/*.ps1, README.md dist/ReverseProxy
+          Copy-Item docs dist/ReverseProxy -Recurse -Force
           ./dist/ReverseProxy/ReverseProxy.exe version
 
   linux-connect-timeout:

@@ -75,5 +75,4 @@ internal sealed class StatusApi(ProxyServer server, TimeProvider time)
             }),
         };
     }
-
 }
