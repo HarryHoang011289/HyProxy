@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Logging;
+using ReverseProxy.Config;
 using ReverseProxy.Hosting;
 
 namespace ReverseProxy.Admin;
@@ -41,25 +42,10 @@ internal sealed class AccountApi(AdminPassword password, AdminSessions sessions,
         return true;
     }
 
-    public void RecordSettingsChange(HttpContext context)
+    public void RecordSettingsChange(HttpContext context, string action, ProxyConfig before, ProxyConfig after)
     {
-        if (context.Response.StatusCode is < 200 or >= 300 ||
-            context.Request.Method is not ("PUT" or "POST") || context.Features.Get<Identity>() is not { } identity)
-        {
-            return;
-        }
-
-        var action = context.Request.Path.Value?.TrimEnd('/').ToLowerInvariant() switch
-        {
-            "/api/config" => "Saved settings",
-            "/api/config/restore" => "Restored settings from a backup",
-            "/api/config/import" => "Imported settings",
-            _ => null,
-        };
-        if (action is not null)
-        {
-            audit.Record(identity.Name, action);
-        }
+        var changes = ChangeReview.DescribeCountries(before, after).ToArray();
+        audit.Record(Name(context), action, changes.Length > 0 ? changes : null);
     }
 
     private static string Name(HttpContext context) => context.Features.GetRequiredFeature<Identity>().Name;

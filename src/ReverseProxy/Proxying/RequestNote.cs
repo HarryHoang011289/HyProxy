@@ -18,8 +18,12 @@ internal sealed class RequestNote(ConfigSnapshot snapshot)
     public TrafficResult? Result { get; set; }
 
     public string Detail { get; set; } = "";
+    public TrafficDenial? DenialReason { get; set; }
     public string Site { get; set; } = "";
     public string Server { get; set; } = "";
+
+    /// <summary>The direct peer's country for access checks and traffic reporting.</summary>
+    public string? Country { get; set; }
 
     /// <summary>The path as the rules see it.</summary>
     public RequestPath Path { get; set; }

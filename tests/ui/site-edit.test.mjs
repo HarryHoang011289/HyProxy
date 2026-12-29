@@ -1,11 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { changeSite, parseHeaders } from '../../src/ReverseProxy/Admin/Ui/site-edit.js';
+import { changeSite, copySiteRules, parseHeaders } from '../../src/ReverseProxy/Admin/Ui/site-edit.js';
 
 const site = (name, ...addresses) => ({ name, servers: addresses.map(address => ({ address })) });
 const setup = () => ({
   sites: [site('Intranet', 'a', 'b'), site('Other', 'c')],
   rules: [{ name: 'Block', sites: ['intranet'], servers: ['a'], action: 'block' }],
+});
+
+test('copy includes only site rules and preserves order, disabled state and conditions', () => {
+  const config = setup();
+  config.sites[1].servers.push({ address: 'http://A:80/' });
+  const global = { name: 'Shared', sites: [], servers: [], action: 'block' };
+  const specific = { name: 'Staff', enabled: false, sites: ['Intranet'], paths: ['/staff'], servers: [], action: 'allow' };
+  config.rules.push(global, specific);
+  const before = structuredClone(config.rules);
+  const changes = copySiteRules(config, 'Intranet', ['Other', 'other']);
+  assert.equal(changes.length, 2);
+  assert.match(changes[1], /allow.*Staff.*off/);
+  before[0].sites.push('Other');
+  before[2].sites.push('Other');
+  assert.deepEqual(config.rules, before);
+  assert.deepEqual(copySiteRules(config, 'Intranet', ['Other']), []);
+});
+
+test('one incompatible server restriction cancels the whole multi-site rule copy', () => {
+  const config = setup();
+  config.sites.push(site('Third', 'a'));
+  config.rules.unshift({ name: 'Office', sites: ['Intranet'], servers: [], action: 'block' });
+  for (const servers of [[{ address: 'c' }], [{ address: 'a', enabled: false }]]) {
+    config.sites[1].servers = servers;
+    const before = structuredClone(config);
+    assert.throws(() => copySiteRules(config, 'intranet', ['Third', 'Other']), /Block.*Other.*server/);
+    assert.deepEqual(config, before);
+  }
 });
 
 test('an unrelated site edit preserves a mixed-case block rule', () => {
@@ -87,7 +115,7 @@ test('headers preserve punctuation and reject duplicate names', () => {
 });
 
 globalThis.sessionStorage = { getItem: () => null, removeItem() {}, setItem() {} };
-const { state, remember, save, replaceConfig, refresh, forget } = await import('../../src/ReverseProxy/Admin/Ui/state.js');
+const { state, remember, save, replaceConfig, refresh, forget, onSaved } = await import('../../src/ReverseProxy/Admin/Ui/state.js');
 const { ApiError, call, noteActivity, useKey } = await import('../../src/ReverseProxy/Admin/Ui/api.js');
 
 test('polling reports only fresh operator activity once, within the current session', async t => {
@@ -158,6 +186,45 @@ test('a stale full restore is never retried', async t => {
   const send = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 409 }));
   await assert.rejects(replaceConfig('restore', { id: 'backup' }, 'old'), { status: 409 });
   assert.equal(send.mock.callCount(), 1);
+});
+
+test('a country confirmation is discarded when its settings or session change', async t => {
+  t.after(() => onSaved(() => {}));
+  for (const action of ['newer', 'sign-out']) {
+    Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+    const reviewing = Promise.withResolvers();
+    const permission = Promise.withResolvers();
+    onSaved(() => assert.fail('Unexpected save'), review => {
+      reviewing.resolve(review);
+      return permission.promise;
+    });
+    const send = t.mock.method(globalThis, 'fetch', async () =>
+      Response.json({ review: { reviewedVersion: 'proposed', unavailable: ['Other'] } }, { status: 422 }));
+    const writing = save(config => { config.trustedCountries = ['AU']; });
+    assert.deepEqual((await reviewing.promise).unavailable, ['Other']);
+    if (action === 'newer') state.version = 'newer';
+    else forget();
+    permission.resolve(true);
+    await assert.rejects(writing, { status: 409 });
+    assert.equal(send.mock.callCount(), 1);
+    send.mock.restore();
+  }
+});
+
+test('a confirmed country edit never retries a rejected confirmation', async t => {
+  Object.assign(state, { version: 'current', config: setup(), live: { sync: { role: 'standalone' } } });
+  t.after(() => onSaved(() => {}));
+  onSaved(() => assert.fail('Unexpected save'), async () => true);
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (path, { body }) => {
+    bodies.push(JSON.parse(body));
+    if (bodies.length === 1) return Response.json({ review: { reviewedVersion: 'proposed' } }, { status: 422 });
+    return Response.json({}, { status: 409 });
+  });
+  await assert.rejects(save(config => { config.trustedCountries = ['AU']; }), { status: 409 });
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1], { ...bodies[0], reviewedVersion: 'proposed' });
+  assert.equal(state.version, 'current');
 });
 
 test('a delayed poll cannot overwrite a completed save', async t => {

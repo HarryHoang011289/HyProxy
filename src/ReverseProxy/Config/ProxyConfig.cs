@@ -11,12 +11,30 @@ public sealed record ProxyConfig
     /// </summary>
     public IReadOnlyList<string> AllowedClients { get; init; } = ["127.0.0.1", "::1"];
 
+    /// <summary>Named selections shared by global and per-site country checks.</summary>
+    public IReadOnlyList<CountryGroupConfig> CountryGroups { get; init; } = [];
+
+    /// <summary>Require a known country on the trusted list in addition to the client address and site rules.</summary>
+    public bool RequireTrustedCountry { get; init; }
+
+    /// <summary>Two-letter country codes. Switching the filter off keeps the selection.</summary>
+    public IReadOnlyList<string> TrustedCountries { get; init; } = [];
+
+    /// <summary>Group names whose countries are added to the direct selection.</summary>
+    public IReadOnlyList<string> TrustedCountryGroups { get; init; } = [];
+
     public IReadOnlyList<SiteConfig> Sites { get; init; } = [];
 
     /// <summary>Checked from top to bottom; the first match decides. No match means allowed.</summary>
     public IReadOnlyList<RuleConfig> Rules { get; init; } = [];
 
     public LogSettings Log { get; init; } = new();
+}
+
+public sealed record CountryGroupConfig
+{
+    public string Name { get; init; } = "";
+    public IReadOnlyList<string> Countries { get; init; } = [];
 }
 
 public sealed record ListenSettings
@@ -48,6 +66,15 @@ public sealed record SiteConfig
     public bool StripPath { get; init; }
 
     public bool RedirectToHttps { get; init; }
+
+    /// <summary>Require a trusted country for this site in addition to any proxy-wide country restriction.</summary>
+    public bool RequireTrustedCountry { get; init; }
+
+    /// <summary>Two-letter country codes for this site. Switching the filter off keeps the selection.</summary>
+    public IReadOnlyList<string> TrustedCountries { get; init; } = [];
+
+    /// <summary>Group names whose countries are added to this site's direct selection.</summary>
+    public IReadOnlyList<string> TrustedCountryGroups { get; init; } = [];
 
     public IReadOnlyList<ServerConfig> Servers { get; init; } = [];
 

@@ -1,4 +1,5 @@
 using System.Net;
+using ReverseProxy.Access;
 
 namespace ReverseProxy.Traffic;
 
@@ -15,7 +16,9 @@ public sealed class RefusedClients(TimeProvider time)
     private readonly Dictionary<IPAddress, Entry> _entries = [];
 
     /// <returns>How many attempts to log now, or 0 when this address was logged less than a minute ago.</returns>
-    public int Add(IPAddress client)
+    public int Add(IPAddress client) => Add(client, out _);
+
+    internal int Add(IPAddress client, out string? country)
     {
         var now = time.GetUtcNow();
         lock (_lock)
@@ -27,9 +30,10 @@ public sealed class RefusedClients(TimeProvider time)
                     _entries.Remove(_entries.MinBy(pair => pair.Value.Last).Key);
                 }
 
-                _entries[client] = entry = new Entry();
+                _entries[client] = entry = new Entry { Country = CountryDatabase.Find(client) };
             }
 
+            country = entry.Country;
             entry.Count++;
             entry.NotLogged++;
             entry.Last = now;
@@ -59,6 +63,7 @@ public sealed class RefusedClients(TimeProvider time)
 
     private sealed class Entry
     {
+        public string? Country { get; init; }
         public int Count, NotLogged;
         public DateTimeOffset Last, Logged = DateTimeOffset.MinValue;
     }

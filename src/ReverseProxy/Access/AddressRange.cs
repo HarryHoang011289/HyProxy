@@ -87,8 +87,7 @@ public readonly struct AddressRange
                 return false;
             }
 
-            // Shifting a 128-bit number by 128 would leave it unchanged, so /0 on IPv6 needs its own case.
-            var hostMask = bits - prefix == 128 ? UInt128.MaxValue : (UInt128.One << (bits - prefix)) - 1;
+            var hostMask = HostMask(bits - prefix);
             var first = ToNumber(network) & ~hostMask;
             range = new(network.AddressFamily, first, first | hostMask, $"{FromNumber(first, network.AddressFamily)}/{prefix}");
             return true;
@@ -103,7 +102,32 @@ public readonly struct AddressRange
         return true;
     }
 
-    private static bool TryParseAddress(string text, out IPAddress address)
+    internal static AddressRange Parse(string entry) =>
+        TryParse(entry, out var range, out var error) ? range : throw new FormatException(error);
+
+    /// <summary>Combine overlapping entries of the same family before scanning their networks.</summary>
+    internal static IEnumerable<(AddressFamily Family, UInt128 First, UInt128 Last)> Merged(IEnumerable<string> entries)
+    {
+        var ranges = entries.Select(Parse).OrderBy(range => range._family).ThenBy(range => range._first).ToArray();
+        for (var i = 0; i < ranges.Length; i++)
+        {
+            var current = ranges[i];
+            var last = current._last;
+            while (i + 1 < ranges.Length && ranges[i + 1]._family == current._family && ranges[i + 1]._first <= last)
+            {
+                i++;
+                last = UInt128.Max(last, ranges[i]._last);
+            }
+
+            yield return (current._family, current._first, last);
+        }
+    }
+
+    // Shifting a 128-bit number by 128 would leave it unchanged, so /0 on IPv6 needs its own case.
+    internal static UInt128 HostMask(int hostBits) =>
+        hostBits == 128 ? UInt128.MaxValue : (UInt128.One << hostBits) - 1;
+
+    internal static bool TryParseAddress(string text, out IPAddress address)
     {
         if (!IPAddress.TryParse(text, out var parsed) || text.Contains('%') || text.Contains('['))
         {
@@ -125,7 +149,7 @@ public readonly struct AddressRange
         return length == 4 ? BinaryPrimitives.ReadUInt32BigEndian(bytes) : BinaryPrimitives.ReadUInt128BigEndian(bytes);
     }
 
-    private static IPAddress FromNumber(UInt128 number, AddressFamily family)
+    internal static IPAddress FromNumber(UInt128 number, AddressFamily family)
     {
         Span<byte> bytes = stackalloc byte[16];
         BinaryPrimitives.WriteUInt128BigEndian(bytes, number);
@@ -154,6 +178,5 @@ public sealed class AddressList
     }
 
     /// <exception cref="FormatException">An entry is invalid. <see cref="Config.ConfigCheck"/> reports those first.</exception>
-    public static AddressList Parse(IEnumerable<string> entries) => new([.. entries.Select(entry =>
-        AddressRange.TryParse(entry, out var range, out var error) ? range : throw new FormatException(error))]);
+    public static AddressList Parse(IEnumerable<string> entries) => new([.. entries.Select(AddressRange.Parse)]);
 }

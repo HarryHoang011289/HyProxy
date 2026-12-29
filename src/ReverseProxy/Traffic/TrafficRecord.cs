@@ -12,7 +12,7 @@ public enum TrafficResult
     /// <summary>Sent to the https:// address.</summary>
     Redirected,
 
-    /// <summary>Stopped by a rule.</summary>
+    /// <summary>Stopped by a rule, country check or rate limit.</summary>
     Blocked,
 
     /// <summary>Not connected at all: the address is not in the list of allowed clients.</summary>
@@ -30,6 +30,19 @@ public enum TrafficResult
 
 internal sealed class TrafficResultConverter() : JsonStringEnumConverter<TrafficResult>(System.Text.Json.JsonNamingPolicy.CamelCase);
 
+/// <summary>The proxy policy that denied access. An HTTP error from a backend is not a policy denial.</summary>
+[JsonConverter(typeof(TrafficDenialConverter))]
+public enum TrafficDenial
+{
+    AddressList,
+    GlobalCountry,
+    SiteCountry,
+    AccessRule,
+    RateLimit,
+}
+
+internal sealed class TrafficDenialConverter() : JsonStringEnumConverter<TrafficDenial>(System.Text.Json.JsonNamingPolicy.CamelCase);
+
 /// <summary>One line of the traffic log.</summary>
 public sealed record TrafficRecord
 {
@@ -38,12 +51,14 @@ public sealed record TrafficRecord
 
     public required DateTimeOffset Time { get; init; }
     public required string Client { get; init; }
+    public string? Country { get; init; }
     public string Method { get; init; } = "";
     public string Scheme { get; init; } = "";
     public string Host { get; init; } = "";
     public string Path { get; init; } = "";
     public int Status { get; init; }
     public required TrafficResult Result { get; init; }
+    public TrafficDenial? DenialReason { get; init; }
     public string Site { get; init; } = "";
     public string Server { get; init; } = "";
 
@@ -57,4 +72,8 @@ public sealed record TrafficRecord
 
     /// <summary>The rule that blocked it, or what went wrong.</summary>
     public string Detail { get; init; } = "";
+
+    /// <summary>True when Detail holds the name of the rule that denied access.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BlockedByRule => DenialReason == TrafficDenial.AccessRule;
 }

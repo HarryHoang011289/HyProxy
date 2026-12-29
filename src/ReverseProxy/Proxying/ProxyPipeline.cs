@@ -65,6 +65,7 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
             {
                 Time = startTime,
                 Client = ClientOf(context).ToString(),
+                Country = note.Country,
                 Method = context.Request.Method,
                 Scheme = context.Request.Scheme,
                 Host = context.Request.Host.Value ?? "",
@@ -78,6 +79,7 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
                 Sent = bytes.Sent,
                 Milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
                 Detail = note.Detail,
+                DenialReason = note.DenialReason,
             });
             var settings = note.Snapshot.Config.Log;
             if (settings.Enabled && settings.QueryStrings && context.Request.QueryString.HasValue)
@@ -116,15 +118,28 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
     /// </summary>
     public Task CheckAddressAsync(HttpContext context, RequestDelegate next)
     {
-        if (RequestNote.Of(context).Snapshot.Active.AllowedClients.Contains(ClientOf(context)))
+        var note = RequestNote.Of(context);
+        var client = ClientOf(context);
+        note.Country = CountryDatabase.Find(client);
+        if (!note.Snapshot.Active.AllowedClients.Contains(client))
         {
-            return next(context);
+            context.Response.Headers.Connection = "close";
+            return Stop(context, StatusCodes.Status403Forbidden, TrafficResult.Refused, "Not in the list of allowed addresses",
+                "No access", $"Your address {client} is not allowed to use this proxy.", TrafficDenial.AddressList);
         }
 
-        context.Response.Headers.Connection = "close";
-        return Stop(context, StatusCodes.Status403Forbidden, TrafficResult.Refused, "Not in the list of allowed addresses",
-            "No access", $"Your address {ClientOf(context)} is not allowed to use this proxy.");
+        // Check the direct peer on every request, including reused connections, before redirects or routing.
+        if (note.Snapshot.Active.CountryDenial(note.Country) is { } denial)
+        {
+            return BlockCountry(context, denial, TrafficDenial.GlobalCountry);
+        }
+
+        return next(context);
     }
+
+    private static Task BlockCountry(HttpContext context, string denial, TrafficDenial reason) =>
+        Stop(context, StatusCodes.Status403Forbidden, TrafficResult.Blocked, denial,
+            "Access blocked", "Access from your location is blocked by the network administrator.", reason);
 
     /// <summary>Finds the site. Requests for an unknown name and requests that go in circles end here.</summary>
     public Task FindSiteAsync(HttpContext context, RequestDelegate next)
@@ -147,6 +162,11 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
         }
 
         note.Settings = site;
+        if (site.RequireTrustedCountry && active.CountryDenial(note.Country, site) is { } denial)
+        {
+            return BlockCountry(context, denial, TrafficDenial.SiteCountry);
+        }
+
         if (context.Request.Headers[LoopHeader] == InstanceId)
         {
             ReportLoop(context, site);
@@ -190,7 +210,7 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
         if (!result.Allowed)
         {
             return Stop(context, StatusCodes.Status403Forbidden, TrafficResult.Blocked, result.Rule ?? "", "Access blocked",
-                "This page is blocked by a rule of the network administrator.");
+                "This page is blocked by a rule of the network administrator.", TrafficDenial.AccessRule);
         }
 
         note.Candidates = allowed;
@@ -213,7 +233,7 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
 
         context.Response.Headers.RetryAfter = seconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return Stop(context, StatusCodes.Status429TooManyRequests, TrafficResult.Blocked, "Request limit reached",
-            "Too many requests", $"Please try again in {seconds} seconds.");
+            "Too many requests", $"Please try again in {seconds} seconds.", TrafficDenial.RateLimit);
     }
 
     private static Task Reloading(HttpContext context) =>
@@ -261,9 +281,11 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
         }
     }
 
-    private static Task Stop(HttpContext context, int status, TrafficResult result, string detail, string title, string text)
+    private static Task Stop(HttpContext context, int status, TrafficResult result, string detail, string title, string text,
+        TrafficDenial? denialReason = null)
     {
         var note = RequestNote.Of(context);
+        note.DenialReason = denialReason;
         (note.Result, note.Detail, note.Page) = (result, detail, (title, text));
         context.Response.StatusCode = status;
         return Task.CompletedTask;

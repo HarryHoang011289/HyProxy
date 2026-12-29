@@ -56,6 +56,436 @@ def check_shared_rule(page, settings):
     assert saved["rules"][1]["servers"] == ["http://127.0.0.1:1"]
 
 
+def check_country_blocks(page, settings):
+    page.get_by_role("link", name="Access", exact=True).click()
+    unrestricted = page.get_by_text("No country restrictions.", exact=True)
+    expect(unrestricted).to_be_visible()
+    # These addresses exercise only the offline preview, never the network.
+    for ip in ("8.8.8.8", "1.0.0.1"):
+        page.get_by_label("Allow an address or range").fill(ip)
+        page.get_by_role("button", name="Allow", exact=True).click()
+        expect(page.get_by_role("button", name=f"Remove {ip}")).to_be_visible()
+    before = json.loads(settings.read_text(encoding="utf-8"))
+    advanced = page.get_by_role("button", name="Advanced settings")
+    editor = page.get_by_role("dialog", name="Advanced settings")
+    required = editor.get_by_role("checkbox", name="Only allow trusted countries", exact=True)
+    search = editor.get_by_role("searchbox", name="Find a country")
+    us = editor.get_by_role("checkbox", name="United States (US)")
+    save = editor.get_by_role("button", name="Save", exact=True)
+    advanced.click()
+    expect(editor).to_contain_text("IP database updated")
+    expect(required).not_to_be_checked()
+    required.check()
+    expect(editor).to_contain_text("including private and loopback IP addresses")
+    save.click()
+    expect(editor).to_contain_text("Select at least one trusted country.")
+    assert json.loads(settings.read_text(encoding="utf-8")) == before
+    search.fill("us")
+    search.press("Enter")
+    page.keyboard.press("Space")
+    expect(us).to_be_checked()
+    search.fill("Canada")
+    editor.get_by_role("checkbox", name="Canada (CA)").check()
+    expect(editor).to_contain_text("2 countries selected")
+    editor.get_by_role("button", name="Remove Canada (CA)").click()
+    # Hold the write open. The drawer must keep the exact submitted selection until the response.
+    pending = []
+
+    def hold_write(route):
+        if route.request.method == "PUT":
+            pending.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/api/config", hold_write)
+    with page.expect_request(lambda request: request.method == "PUT" and request.url.endswith("/api/config")):
+        save.click()
+    expect(page.locator("dialog.editor form[inert]")).to_have_count(1)
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog.editor[open]")).to_have_count(1)
+    pending[0].fulfill(status=503, json={"message": "Save temporarily unavailable."})
+    page.unroute("**/api/config", hold_write)
+    expect(editor).to_contain_text("Save temporarily unavailable.")
+    expect(editor).to_contain_text("1 country selected")
+    assert json.loads(settings.read_text(encoding="utf-8")) == before
+    save.click()
+    expect(editor).to_have_count(0)
+    page.reload()
+    restricted = page.get_by_role("heading", name="Trusted countries only")
+    expect(restricted).to_be_visible()
+    expect(page.get_by_text("United States (US)", exact=True)).to_be_visible()
+    enabled = {**before, "requireTrustedCountry": True, "trustedCountries": ["US"]}
+    assert json.loads(settings.read_text(encoding="utf-8")) == enabled
+
+    address = page.get_by_label("Address", exact=True)
+    client = page.get_by_label("Client's IP address")
+    check = page.get_by_role("button", name="Check", exact=True)
+    answer = page.locator(".answer")
+    address.fill("https://other.example/")
+    client.fill("127.0.0.1")
+    check.click()
+    expect(answer).to_contain_text("no known country")
+    client.fill("8.8.8.8")
+    check.click()
+    expect(answer).to_contain_text("Allowed.")
+    expect(answer).to_contain_text("United States (US)")
+    address.fill("https://intranet.example/")
+    check.click()
+    expect(answer).to_contain_text('The rule "Office only" blocks it.')
+    address.fill("https://other.example/")
+    client.fill("1.0.0.1")
+    check.click()
+    expect(answer).to_contain_text("Country AU is outside the trusted list")
+
+    # A failed live poll cannot keep a stale country summary or preview after a successful write.
+    def failed_poll(route):
+        route.fulfill(status=503, json={"message": "Status temporarily unavailable."})
+
+    page.route("**/api/live?*", failed_poll)
+    advanced.click()
+    expect(required).to_be_checked()
+    required.uncheck()
+    save.click()
+    expect(unrestricted).to_be_visible()
+    expect(answer).to_contain_text("Allowed.")
+    expect(page.locator(".notices")).to_contain_text("Status temporarily unavailable.")
+    page.unroute("**/api/live?*", failed_poll)
+    assert json.loads(settings.read_text(encoding="utf-8")) == {**enabled, "requireTrustedCountry": False}
+    page.reload()
+    advanced.click()
+    expect(required).not_to_be_checked()
+    required.check()
+    expect(us).to_be_checked()
+    save.click()
+    expect(restricted).to_be_visible()
+    assert json.loads(settings.read_text(encoding="utf-8")) == enabled
+
+    # Opening an older export must show lost protections before committing anything.
+    page.get_by_role("link", name="Settings", exact=True).click()
+    older = {key: value for key, value in before.items() if key not in ("trustedCountries", "requireTrustedCountry")}
+    page.get_by_label("Configuration file").set_input_files({
+        "name": "earlier.json", "mimeType": "application/json", "buffer": json.dumps(older).encode(),
+    })
+    page.get_by_role("button", name="Import JSON").click()
+    review = page.get_by_role("dialog", name="Replace active settings?")
+    expect(review).to_contain_text("Global trusted countries")
+    expect(review).to_contain_text("Current · US")
+    expect(review).to_contain_text("Proposed · Off")
+    review.get_by_role("button", name="Cancel").click()
+    assert json.loads(settings.read_text(encoding="utf-8")) == enabled
+    page.get_by_role("link", name="Access", exact=True).click()
+    advanced.click()
+    editor.get_by_role("button", name="Clear all").click()
+    save.click()
+    expect(editor).to_contain_text("Select at least one trusted country.")
+    assert json.loads(settings.read_text(encoding="utf-8")) == enabled
+    required.uncheck()
+    save.click()
+    expect(unrestricted).to_be_visible()
+    assert json.loads(settings.read_text(encoding="utf-8")) == before
+    page.get_by_role("link", name="Sites", exact=True).click()
+
+
+def check_site_countries(page, settings):
+    before = json.loads(settings.read_text(encoding="utf-8"))
+    editor = page.get_by_role("dialog", name="Edit Other", exact=True)
+    required = editor.get_by_role("checkbox", name="Only allow trusted countries", exact=True)
+    australia = editor.get_by_role("checkbox", name="Australia (AU)", exact=True)
+    save = editor.get_by_role("button", name="Save", exact=True)
+
+    def edit_countries():
+        page.get_by_role("button", name="Edit Other", exact=True).click()
+        section = editor.locator("details", has=page.locator("summary", has_text="Trusted countries"))
+        if section.get_attribute("open") is None:
+            section.locator("summary").click()
+
+    edit_countries()
+    expect(required).not_to_be_checked()
+    required.check()
+    save.click()
+    expect(editor.locator("details[open]")).to_contain_text("Select at least one trusted country.")
+    assert json.loads(settings.read_text(encoding="utf-8")) == before
+    editor.get_by_role("searchbox", name="Find a country").fill("Australia")
+    australia.check()
+
+    # The saved site is unrestricted. Preview the proposed list and a new host without publishing either.
+    preview = editor.locator("details", has=page.locator("summary", has_text="Test access"))
+    test = preview.get_by_role("button", name="Test access", exact=True)
+    test_client = preview.get_by_label("Client's IP address")
+    test_url = preview.get_by_label("Site URL")
+    result = preview.locator(".answer")
+    preview.locator("summary").click()
+    expect(test_url).to_have_value("https://other.example/")
+    hosts = editor.get_by_label("Host names", exact=True)
+    hosts.fill("draft.example")
+    expect(test_url).to_have_value("https://draft.example/")
+    test_client.fill("8.8.8.8")
+    test.click()
+    expect(result).to_contain_text('Country US is outside the trusted list for site "Other"')
+    test_client.fill("1.0.0.1")
+    test.click()
+    expect(result).to_contain_text("Allowed.")
+    expect(result).to_contain_text("Australia (AU)")
+    hosts.fill("other.example")
+    expect(result).to_be_empty()
+    assert json.loads(settings.read_text(encoding="utf-8")) == before
+    save.click()
+    expect(editor).to_have_count(0)
+    page.reload()
+    intranet, other = before["sites"]
+    restricted = {**other, "requireTrustedCountry": True, "trustedCountries": ["AU"]}
+    site_only = {**before, "sites": [intranet, restricted]}
+    assert json.loads(settings.read_text(encoding="utf-8")) == site_only
+    other_card = page.locator("section").filter(has=page.get_by_role("heading", name="Other", exact=True))
+    intranet_card = page.locator("section").filter(has=page.get_by_role("heading", name="Intranet", exact=True))
+    expect(other_card.locator(".country-summary")).to_have_text("Australia (AU)")
+    expect(intranet_card.locator(".country-summary")).to_have_count(0)
+
+    # The site name belongs in the country denial, but it isn't an access rule.
+    public = before["listen"]["httpPort"]
+    try:
+        urlopen(Request(f"http://127.0.0.1:{public}/", headers={"Host": "other.example"}), timeout=5)
+    except HTTPError as failure:
+        assert failure.code == 403
+    else:
+        raise AssertionError("The site's country check should deny a loopback client")
+    page.get_by_role("link", name="Traffic", exact=True).click()
+    row = page.get_by_role("row").filter(has_text="GET other.example/")
+    expect(row).to_contain_text("no known country")
+    expect(row).not_to_contain_text("By the rule")
+    expect(row).to_contain_text("Site country list")
+    page.get_by_label("Website", exact=True).select_option("site:Other")
+    page.get_by_label("Country", exact=True).select_option("unknown")
+    reason = page.get_by_label("Denial reason", exact=True)
+    reason.select_option("accessRule")
+    expect(row).to_have_count(0)
+    reason.select_option("siteCountry")
+    expect(row).to_be_visible()
+    totals = page.get_by_role("table", name="Traffic by country")
+    expect(totals.get_by_role("row").filter(has_text="Unknown")).to_be_visible()
+    period = page.get_by_label("Chart period")
+    expect(period).to_have_value("live")
+    expect(page.get_by_text("All websites · Last 10 minutes")).to_be_visible()
+    period.select_option("hour")
+    expect(page.get_by_role("img", name="Requests per 60 seconds")).to_be_visible()
+    expect(page.get_by_text("All websites · Last 1 hour")).to_be_visible()
+    period.select_option("day")
+    expect(page.get_by_text("All websites · Last 24 hours")).to_be_visible()
+    expect(totals).to_contain_text("Unknown")
+
+    # Both IPs are on the address list from the global test. Only Other requires Australia.
+    page.get_by_role("link", name="Access", exact=True).click()
+    expect(page.get_by_text("No global country restriction.", exact=True)).to_be_visible()
+    address = page.get_by_label("Address", exact=True)
+    client = page.get_by_label("Client's IP address")
+    check = page.get_by_role("button", name="Check", exact=True)
+    answer = page.locator(".answer")
+    address.fill("https://other.example/")
+    client.fill("1.0.0.1")
+    check.click()
+    expect(answer).to_contain_text("Allowed.")
+    client.fill("8.8.8.8")
+    check.click()
+    expect(answer).to_contain_text("Blocked.")
+    expect(answer).to_contain_text("United States (US)")
+    expect(answer).to_contain_text('for site "Other"')
+    address.fill("https://intranet.example/")
+    check.click()
+    expect(answer).to_contain_text('The rule "Office only" blocks it.')
+
+    # A global edit can close a site's last remaining country. Check both editors warn.
+    advanced = page.get_by_role("button", name="Advanced settings")
+    global_editor = page.get_by_role("dialog", name="Advanced settings")
+    global_required = global_editor.get_by_role("checkbox", name="Only allow trusted countries", exact=True)
+    global_save = global_editor.get_by_role("button", name="Save", exact=True)
+    advanced.click()
+    global_required.check()
+    global_editor.get_by_role("checkbox", name="United States (US)").check()
+    expect(global_editor).to_contain_text("No country will pass both checks for Other.")
+    global_save.click()
+    confirm = page.get_by_role("dialog", name="Make sites inaccessible?", exact=True)
+    expect(confirm).to_contain_text("Other")
+    confirm.get_by_role("button", name="Cancel", exact=True).click()
+    expect(confirm).to_have_count(0)
+    expect(global_editor).to_be_visible()
+    expect(global_editor.get_by_role("checkbox", name="United States (US)")).to_be_checked()
+    assert json.loads(settings.read_text(encoding="utf-8")) == site_only
+    global_save.click()
+    confirm.get_by_role("button", name="Save anyway", exact=True).click()
+    expect(global_editor).to_have_count(0)
+    page.reload()
+    page.get_by_role("link", name="Sites", exact=True).click()
+    notices = page.locator(".notices")
+    expect(notices).to_contain_text("Other is inaccessible")
+    expect(other_card).to_contain_text("No country passes both checks. This site is inaccessible.")
+    expect(intranet_card.locator(".country-summary")).to_have_text("United States (US)")
+    expect(intranet_card).to_contain_text("Global list")
+
+    # Add the US to Other's draft. The two lists should then admit the US only.
+    edit_countries()
+    expect(required).to_be_checked()
+    expect(australia).to_be_checked()
+    expect(editor).to_contain_text("No country passes both checks.")
+    preview.locator("summary").click()
+    test_client.fill("8.8.8.8")
+    test.click()
+    expect(result).to_contain_text('Country US is outside the trusted list for site "Other"')
+    editor.get_by_role("checkbox", name="United States (US)").check()
+    expect(result).to_be_empty()
+    expect(editor).not_to_contain_text("No country passes both checks.")
+    test.click()
+    expect(result).to_contain_text("Allowed.")
+    test_client.fill("1.0.0.1")
+    test.click()
+    expect(result).to_contain_text("Country AU is outside the trusted list.")
+    save.click()
+    expect(editor).to_have_count(0)
+    expect(other_card.locator(".country-summary")).to_have_text("United States (US)")
+    expect(other_card).to_contain_text("Global and site lists")
+    expect(notices).not_to_contain_text("Other is inaccessible")
+    edit_countries()
+    editor.get_by_role("button", name="Clear all").click()
+    required.uncheck()
+    save.click()
+    expect(editor).to_have_count(0)
+    page.get_by_role("link", name="Access", exact=True).click()
+    advanced.click()
+    global_editor.get_by_role("button", name="Clear all").click()
+    global_required.uncheck()
+    global_save.click()
+    expect(global_editor).to_have_count(0)
+    assert json.loads(settings.read_text(encoding="utf-8")) == before
+    page.get_by_role("link", name="Sites", exact=True).click()
+
+
+def check_country_groups(page, settings):
+    def saved():
+        return json.loads(settings.read_text(encoding="utf-8"))
+
+    def save_editor(editor):
+        editor.get_by_role("button", name="Save", exact=True).click()
+        expect(page.locator("dialog[open]")).to_have_count(0)
+
+    before = saved()
+    access = page.get_by_role("link", name="Access", exact=True)
+    sites = page.get_by_role("link", name="Sites", exact=True)
+    access.click()
+    page.get_by_role("button", name="Add country group").click()
+    group = page.get_by_role("dialog", name="Add country group")
+    group.get_by_label("Group name").fill("Oceania")
+    group.get_by_role("checkbox", name="Australia (AU)", exact=True).check()
+    save_editor(group)
+    created = {**before, "countryGroups": [{"name": "Oceania", "countries": ["AU"]}]}
+    page.get_by_role("button", name="Delete group Oceania").click()
+    page.get_by_role("dialog", name="Delete group Oceania?").get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert saved() == created
+
+    page.get_by_role("link", name="Accounts", exact=True).click()
+    audit = page.locator("details").filter(has_text="Country group · Oceania")
+    summary = audit.locator("summary", has_text="Country changes")
+    expect(summary).to_be_visible()
+    expect(audit.get_by_text("After · AU", exact=True)).not_to_be_visible()
+    summary.click()
+    expect(audit.get_by_text("Before · Group absent", exact=True)).to_be_visible()
+    expect(audit.get_by_text("After · AU", exact=True)).to_be_visible()
+
+    access.click()
+    page.get_by_role("button", name="Advanced settings").click()
+    advanced = page.get_by_role("dialog", name="Advanced settings")
+    advanced.get_by_role("checkbox", name="Only allow trusted countries", exact=True).check()
+    advanced.get_by_role("checkbox", name="Oceania", exact=True).check()
+    save_editor(advanced)
+    global_only = {**created, "requireTrustedCountry": True, "trustedCountryGroups": ["Oceania"]}
+    assert saved() == global_only
+    expect(page.get_by_role("button", name="Delete group Oceania")).to_be_disabled()
+
+    # Both sites get a group and a direct selection. Only the group's countries pass the global check.
+    sites.click()
+    apply = page.get_by_role("button", name="Apply access settings", exact=True)
+    bulk = page.get_by_role("dialog", name="Apply access settings", exact=True)
+    review = page.get_by_role("dialog", name="Review site changes", exact=True)
+    save = bulk.get_by_role("button", name="Save", exact=True)
+    confirm = review.get_by_role("button", name="Apply changes", exact=True)
+    targets = bulk.get_by_role("group", name="Apply to sites")
+    apply.click()
+    targets.get_by_role("button", name="Select all").click()
+    save.click()
+    expect(bulk).to_contain_text("Select at least one trusted country or group.")
+    oceania = bulk.get_by_role("checkbox", name="Oceania", exact=True)
+    oceania.check()
+    bulk.get_by_role("checkbox", name="Canada (CA)", exact=True).check()
+    save.click()
+    for site in before["sites"]:
+        expect(review.get_by_role("heading", name=site["name"], exact=True)).to_be_visible()
+    expect(review).to_contain_text("After · On — Groups · Oceania — Individual countries · CA")
+    expect(review).to_contain_text("No changes to access rules.")
+    review.get_by_role("button", name="Cancel").click()
+    expect(oceania).to_be_checked()
+    assert saved() == global_only
+    save.click()
+    confirm.click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assigned = [{**site, "requireTrustedCountry": True, "trustedCountryGroups": ["Oceania"],
+                 "trustedCountries": ["CA"]} for site in before["sites"]]
+    assert saved() == {**global_only, "sites": assigned}
+    expect(page.locator(".country-summary")).to_have_text(["Australia (AU)"] * 2)
+
+    # A dormant selection must follow a rename just like the active site and global selection.
+    page.get_by_role("button", name="Edit Other", exact=True).click()
+    other = page.get_by_role("dialog", name="Edit Other", exact=True)
+    other.locator("summary", has_text="Trusted countries").click()
+    expect(other.get_by_role("checkbox", name="Oceania", exact=True)).to_be_checked()
+    other.get_by_role("checkbox", name="Only allow trusted countries", exact=True).uncheck()
+    save_editor(other)
+    access.click()
+    page.get_by_role("button", name="Edit group Oceania").click()
+    group = page.get_by_role("dialog", name="Edit group Oceania")
+    group.get_by_label("Group name").fill("Pacific")
+    group.get_by_role("checkbox", name="New Zealand (NZ)", exact=True).check()
+    save_editor(group)
+    pacific = [{**site, "trustedCountryGroups": ["Pacific"]} for site in assigned]
+    renamed = {**global_only, "countryGroups": [{"name": "Pacific", "countries": ["AU", "NZ"]}],
+               "trustedCountryGroups": ["Pacific"], "sites": [pacific[0], {**pacific[1], "requireTrustedCountry": False}]}
+    assert saved() == renamed
+    page.reload()
+    expect(page.get_by_role("button", name="Delete group Pacific")).to_be_disabled()
+    sites.click()
+    expect(page.locator(".country-summary")).to_have_text(["Australia (AU), New Zealand (NZ)"] * 2)
+
+    # Copying the policy must leave rules alone until the operator opts in.
+    rules = bulk.get_by_role("checkbox", name="Also copy site rules", exact=True)
+
+    def copy_intranet():
+        apply.click()
+        bulk.get_by_label("Copy from site").select_option("Intranet")
+        expect(targets.get_by_role("checkbox", name="Intranet")).to_be_disabled()
+        targets.get_by_role("checkbox", name="Other").check()
+        expect(rules).not_to_be_checked()
+
+    copy_intranet()
+    save.click()
+    expect(review).to_contain_text("Before · Off")
+    expect(review).to_contain_text("After · On — Groups · Pacific")
+    expect(review).to_contain_text("No changes to access rules.")
+    confirm.click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    copied = {**renamed, "sites": pacific}
+    assert saved() == copied
+    copy_intranet()
+    rules.check()
+    save.click()
+    expect(review).to_contain_text("Extend block rule “Office only” to Other")
+    review.get_by_role("button", name="Cancel").click()
+    expect(rules).to_be_checked()
+    assert saved() == copied
+    save.click()
+    confirm.click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    office, shared = before["rules"]
+    assert saved() == {**copied, "rules": [{**office, "sites": ["Intranet", "Other"]}, shared]}
+
+
 def check_dashboard(page):
     # One keystroke after sign-in marks one poll. No intervening clicks or form changes.
     def live(request):
@@ -79,7 +509,8 @@ def exercise(folder):
         "sites": [{"name": name, "hosts": [name.lower() + ".example"], "servers": [{"address": "http://127.0.0.1:1"}],
                    "healthCheck": {"enabled": False}} for name in ("Intranet", "Other")],
         "rules": [{"name": "Office only", "action": "block", "sites": ["intranet"]},
-                  {"name": "Shared", "action": "block", "sites": ["Intranet", "Other"], "servers": ["http://127.0.0.1:1"]}],
+                  {"name": "Shared", "action": "block", "sites": ["Intranet", "Other"], "paths": ["/private"],
+                   "servers": ["http://127.0.0.1:1"]}],
     }
     config["sites"][0]["acceptAnyCertificate"] = True
     settings = folder / "config.json"
@@ -149,9 +580,24 @@ def exercise(folder):
             else:
                 raise AssertionError("Request should have been blocked")
 
+            page.get_by_role("link", name="Traffic", exact=True).click()
+            page.get_by_label("Which requests").select_option("blocked")
+            request = page.get_by_role("row").filter(has_text="GET intranet.example/")
+            expect(request).to_contain_text("Blocked")
+            expect(request).to_contain_text('By the rule "Office only"')
+            page.get_by_role("button", name="Pause").click()
+            page.get_by_label("Find requests").fill("absent.example")
+            expect(page.get_by_text("None of the latest requests match.")).to_be_visible()
+            page.get_by_label("Find requests").clear()
+            expect(request).to_be_visible()
+            page.get_by_role("button", name="Continue").click()
+
             page.locator("nav").get_by_text("Accounts").click()
             expect(page.get_by_text("Audit history", exact=True)).to_be_visible()
             page.locator("nav").get_by_text("Settings").click()
+            database = page.locator("section").filter(has=page.get_by_role("heading", name="Country database"))
+            expect(database).to_contain_text("Bundled")
+            expect(database).to_contain_text("SHA-256")
             logging = page.get_by_label("Write every request to a file")
             queries = page.get_by_label("Include query parameter names in CSV files")
             logging.uncheck()
@@ -164,6 +610,15 @@ def exercise(folder):
             assert data == saved
             page.get_by_role("button", name="Show backups").click()
             page.get_by_role("button", name="Restore", exact=True).first.click()
+            comparison = page.get_by_role("dialog", name="Replace active settings?")
+            expect(comparison).to_contain_text("Intranet · Requests per minute")
+            expect(comparison).to_contain_text("Current · 60")
+            expect(comparison).to_contain_text("Proposed · 0")
+            expect(comparison).to_contain_text("X-Region")
+            expect(comparison).not_to_contain_text("East")
+            comparison.get_by_role("button", name="Cancel").click()
+            assert json.loads(settings.read_text(encoding="utf-8")) == saved
+            page.get_by_role("button", name="Restore", exact=True).first.click()
             with page.expect_event("load"):
                 page.get_by_role("button", name="Replace settings").click()
             expect(page.get_by_role("button", name="Import JSON")).to_be_visible()
@@ -175,6 +630,9 @@ def exercise(folder):
             assert json.loads(settings.read_text(encoding="utf-8")) == saved
             check_busy_port(page, public)
             check_shared_rule(page, settings)
+            check_country_blocks(page, settings)
+            check_site_countries(page, settings)
+            check_country_groups(page, settings)
             page.get_by_role("button", name="Sign out").click()
             page.get_by_label("Password", exact=True).fill(password)
             page.get_by_role("button", name="Sign in").click()

@@ -1,8 +1,8 @@
 using System.Diagnostics;
-using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using ReverseProxy.Access;
 using ReverseProxy.Config;
 using ReverseProxy.Proxying;
 
@@ -14,9 +14,12 @@ internal sealed class DiagnosticsApi(ConfigStore store)
     {
         routes.MapPost("/api/test-server", TestServerAsync);
         routes.MapPost("/api/test-access", TestAccess);
+        routes.MapPost("/api/test-site-access", TestSiteAccess);
+        routes.MapGet("/api/countries", () => new { CountryDatabase.Codes, CountryDatabase.Version.Updated, CountryDatabase.Version });
     }
 
-    private static IResult Invalid(string message) => Results.BadRequest(new { message });
+    private static IResult Invalid(IReadOnlyList<ConfigProblem> problems) =>
+        Results.BadRequest(new { problems[0].Message, problems });
 
     /// <summary>Asks a server for a page, the same way the proxy would.</summary>
     private async Task<IResult> TestServerAsync(TestServerRequest request, CancellationToken cancellationToken)
@@ -69,23 +72,58 @@ internal sealed class DiagnosticsApi(ConfigStore store)
     }
 
     /// <summary>Explains whether a client could open a URL, and what decides it.</summary>
-    private IResult TestAccess(TestAccessRequest request)
+    private IResult TestAccess(TestAccessRequest request) =>
+        PreviewAccess(store.Current.Active, request.Client, request.Url);
+
+    /// <summary>Checks the editor's draft, including its updated rule references, without publishing it.</summary>
+    private IResult TestSiteAccess(TestSiteAccessRequest request)
     {
-        if (!IPAddress.TryParse(request.Client.Trim(), out var client))
+        if (request.BasedOn != store.Current.Version)
         {
-            return Invalid("Enter the client's IP address, such as 10.0.0.25.");
+            return Results.Conflict(new { Message = "The settings have changed. Reopen the site editor and check access again." });
         }
 
-        var text = request.Url.Trim();
+        var (config, problems) = ConfigCheck.Run(request.Config);
+        if (problems.Count > 0)
+        {
+            return Invalid(problems);
+        }
+
+        if (request.SiteIndex < 0 || request.SiteIndex >= config.Sites.Count)
+        {
+            return Invalid([new("siteIndex", "Choose a site in the draft settings.")]);
+        }
+
+        return PreviewAccess(new ActiveConfig(config), request.Client, request.Url, config.Sites[request.SiteIndex]);
+    }
+
+    private static IResult PreviewAccess(ActiveConfig active, string clientText, string urlText, SiteConfig? expected = null)
+    {
+        IResult InputError(string field, string message) =>
+            expected is null ? Results.BadRequest(new { message }) : Invalid([new(field, message)]);
+
+        if (!AddressRange.TryParseAddress(clientText.Trim(), out var client))
+        {
+            return InputError("client", "Enter the client's IP address, such as 10.0.0.25.");
+        }
+
+        var text = urlText.Trim();
         if (!Uri.TryCreate(text.Contains("://") ? text : "http://" + text, UriKind.Absolute, out var url) || url.Scheme is not ("http" or "https"))
         {
-            return Invalid("Enter an address, such as http://intranet.example.com/admin.");
+            return InputError("url", "Enter an address, such as http://intranet.example.com/admin.");
         }
 
-        var (allowed, message) = store.Current.Active.PreviewAccess(client, url);
-        return Answer(allowed, message);
+        if (expected is not null)
+        {
+            var match = active.MatchPreviewSite(url, out _);
+            if (match != expected)
+            {
+                var reason = match is null ? "No site matches this address." : $"This address belongs to the site \"{match.Name}\".";
+                return InputError("url", $"{reason} Enter an address for \"{expected.Name}\".");
+            }
+        }
 
-        static IResult Answer(bool allowed, string message) => Results.Json(new { Allowed = allowed, Message = message }, ConfigJson.Options);
+        return Results.Json(active.PreviewAccess(client, url), ConfigJson.Options);
     }
 
     private sealed record TestServerRequest(string Address, string Host = "", string Path = "/", bool AcceptAnyCertificate = false,
@@ -93,4 +131,5 @@ internal sealed class DiagnosticsApi(ConfigStore store)
         IReadOnlyDictionary<string, string>? RequestHeaders = null);
 
     private sealed record TestAccessRequest(string Client, string Url);
+    private sealed record TestSiteAccessRequest(string Client, string Url, ProxyConfig Config, string BasedOn, int SiteIndex);
 }

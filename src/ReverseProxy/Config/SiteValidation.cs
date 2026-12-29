@@ -56,6 +56,8 @@ public sealed partial class ConfigCheck
             Hosts = [.. site.Hosts.Select((host, i) => CheckHost(host, $"{field}.hosts[{i}]")).Distinct()],
             Path = path,
             StripPath = site.StripPath && path != "/",
+            TrustedCountries = CheckCountries(site.TrustedCountries, site.RequireTrustedCountry && site.TrustedCountryGroups.Count == 0, $"{field}.trustedCountries"),
+            TrustedCountryGroups = CheckCountryGroupNames(site.TrustedCountryGroups, $"{field}.trustedCountryGroups"),
             Servers = servers,
             HealthCheck = CheckHealth(site.HealthCheck, $"{field}.healthCheck"),
         };

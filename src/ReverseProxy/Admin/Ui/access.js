@@ -1,6 +1,8 @@
 // Who may connect, and what they may open.
-import { h, fill, icon, iconButton, count, drawWhenChanged, formatTime } from './dom.js';
-import { ask, busy, Form, lines, openEditor, readLines, toast } from './form.js';
+import { h, fill, icon, iconButton, drawWhenChanged, formatTime } from './dom.js';
+import { countryCodes, countryLabel, countryPicker, countrySettings, getCountries, trustedWarning } from './countries.js';
+import { countryGroupsPanel } from './country-groups.js';
+import { ask, busy, Form, lines, openEditor, readLines, saving, toast } from './form.js';
 import { call } from './api.js';
 import { remember, save, state } from './state.js';
 
@@ -10,18 +12,36 @@ export function open(page) {
   const allowed = h('div', { class: 'table' });
   const refused = h('div');
   const rules = h('ol', { class: 'rules' });
+  const advanced = h('button', { type: 'button', onclick: () => loadCountries(advanced) }, 'Advanced settings');
+  const countries = h('div', { class: 'stack' });
+  const groups = countryGroupsPanel();
+  const preview = tryOut();
   fill(page,
-    h('header', {}, h('h1', {}, title)),
+    h('header', {}, h('h1', {}, title), advanced),
     h('section', {},
       h('h2', {}, 'Who may connect'),
-      h('p', { class: 'quiet-text' }, 'Only these addresses can use the proxy. Everybody else is cut off without an answer.'),
-      allowed, addressForm()),
-    refused,
+      h('p', { class: 'quiet-text' }, 'Only addresses on this list can connect. Country checks and access rules still apply.'),
+      allowed, addressForm(), countries),
+    groups.element, refused,
     h('section', {},
       h('header', {}, h('h2', {}, 'Rules'), h('button', { type: 'button', onclick: () => edit() }, 'Add rule')),
-      h('p', { class: 'quiet-text' }, 'Rules block or allow requests by client, site, path or server. They are checked from top to bottom, and the first one that matches decides. Whatever no rule matches is allowed.'),
+      h('p', { class: 'quiet-text' }, 'After the address and country checks, the first matching rule decides. Rules can match a client, site, path or server. Requests that match no rule are allowed.'),
       rules),
-    tryOut());
+    preview.element);
+
+  const drawCountries = drawWhenChanged(([required, codes, assigned, sites, follower]) => {
+    advanced.hidden = follower;
+    fill(countries,
+      required ? [
+        h('h3', {}, 'Trusted countries only'),
+        h('p', { class: 'country-summary' }, codes.map(countryLabel).sort().join(', ')),
+        assigned.length > 0 && h('p', { class: 'hint' }, 'Country groups · ', assigned.join(', ')),
+        h('p', { class: 'hint' }, trustedWarning),
+      ] : h('p', { class: 'quiet-text' }, sites.length ? 'No global country restriction.' : 'No country restrictions.'),
+      sites.length > 0 && h('p', { class: 'hint' },
+        'Site-specific trusted countries apply to ', sites.join(', '), '. ', h('a', { href: '#sites' }, 'Review site settings')),
+      follower && h('p', { class: 'hint' }, 'Change country settings on the publisher.'));
+  });
 
   const drawAllowed = drawWhenChanged(addresses => fill(allowed, h('table', { class: 'with-buttons' }, h('tbody', {}, addresses.map(address => h('tr', {},
     h('td', { class: 'wrap' }, address),
@@ -45,9 +65,35 @@ export function open(page) {
 
   return () => {
     drawAllowed(state.config.allowedClients);
+    const filteredSites = state.config.sites.filter(site => site.requireTrustedCountry).map(site => site.name);
+    drawCountries([state.config.requireTrustedCountry, countryCodes(state.config, state.config.countryGroups),
+      state.config.trustedCountryGroups ?? [], filteredSites, state.live.sync.role === 'follower']);
+    groups.update();
     drawRefused(state.live.refused);
     drawRules(state.config.rules);
+    preview.versionChanged(state.version);
   };
+}
+
+function siteLists(config) {
+  return config.sites.filter(site => site.requireTrustedCountry).map(site => ({ name: site.name, ...countrySettings(site) }));
+}
+
+async function loadCountries(button) {
+  try {
+    const catalogue = await busy(button, getCountries);
+    if (!button.isConnected || button.hidden) return;
+    const isSame = remember(config => [countrySettings(config), config.countryGroups, siteLists(config)]);
+    const draft = countrySettings(state.config);
+    const restrictedSites = siteLists(state.config);
+    const groups = state.config.countryGroups;
+    openEditor('Advanced settings', form => countryPicker(form, draft, catalogue, { restrictedSites, groups }), () => {
+      const edited = { ...draft };
+      return save(config => Object.assign(config, edited), isSame);
+    }, () => '');
+  } catch (error) {
+    if (button.isConnected) toast(error.message);
+  }
 }
 
 const meaning = {
@@ -66,7 +112,7 @@ function addressForm() {
     onsubmit: event => {
       event.preventDefault();
       form.clear();
-      busy(button, () => save(config => config.allowedClients.push(input.value))).then(() => {
+      saving(button, () => save(config => config.allowedClients.push(input.value))).then(() => {
         input.value = '';
         toast('Saved. The change is already in effect.');
       }, error => form.showError(error));
@@ -80,7 +126,7 @@ function addressForm() {
 async function allow(address, button) {
   try {
     await busy(button, () => save(config => config.allowedClients.push(address)));
-    toast(`${address} may connect now.`);
+    toast(`${address} was added to the address list.`);
   } catch (error) {
     toast(error.message);
   }
@@ -185,20 +231,47 @@ function tryOut() {
   const url = h('input', { placeholder: 'https://intranet.example.com/admin', id: 'try-url' });
   const answer = h('div', { class: 'answer', role: 'status' });
   const button = h('button', {}, 'Check');
-  return h('section', {},
+  let revision = 0;
+  let tested = false;
+  function clear() {
+    revision++;
+    tested = false;
+    button.disabled = false;
+    fill(answer);
+  }
+
+  async function check() {
+    const started = ++revision;
+    const version = state.version;
+    const current = () => started === revision && version === state.version && answer.isConnected;
+    tested = true;
+    button.disabled = true;
+    fill(answer, 'Checking access…');
+    try {
+      const { allowed, message, country } = await call('POST', '/api/test-access', { client: client.value, url: url.value });
+      if (current()) fill(answer, icon(allowed ? 'ok' : 'blocked'),
+        h('span', {}, h('strong', {}, allowed ? 'Allowed. ' : 'Blocked. '), message,
+          h('span', { class: 'hint' }, country ? countryLabel(country) : 'Country unknown')));
+    } catch (error) {
+      if (current()) fill(answer, icon('error'), h('span', {}, error.message));
+    } finally {
+      if (started === revision) button.disabled = false;
+    }
+  }
+
+  const element = h('section', {},
     h('h2', {}, 'Try it out'),
-    h('p', { class: 'quiet-text' }, 'Shows whether a client could open an address, and what decides it. No request is sent.'),
+    h('p', { class: 'quiet-text' }, 'Check the IP address, trusted countries and access rules for a URL. This does not contact the server or test redirects.'),
     h('form', {
-      class: 'inline-form',
+      class: 'inline-form', oninput: clear,
       onsubmit: event => {
         event.preventDefault();
-        busy(button, () => call('POST', '/api/test-access', { client: client.value, url: url.value })).then(
-          ({ allowed, message }) => fill(answer, icon(allowed ? 'ok' : 'blocked'), h('span', {}, h('strong', {}, allowed ? 'Allowed. ' : 'Blocked. '), message)),
-          error => fill(answer, icon('error'), h('span', {}, error.message)));
+        check();
       },
     },
       h('div', { class: 'field' }, h('label', { for: 'try-client' }, 'Client\'s IP address'), client),
       h('div', { class: 'field' }, h('label', { for: 'try-url' }, 'Address'), url),
       button),
     answer);
+  return { element, versionChanged: drawWhenChanged(() => { if (tested) check(); }) };
 }

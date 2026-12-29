@@ -118,7 +118,9 @@ public sealed class ConfigStore : IDisposable
         }
     }
 
-    public SaveResult Restore(string id, string basedOn)
+    public SaveResult Restore(string id, string basedOn) => Restore(id, basedOn, null);
+
+    internal SaveResult Restore(string id, string basedOn, ChangeReview? review)
     {
         byte[]? bytes;
         lock (_lock)
@@ -128,23 +130,28 @@ public sealed class ConfigStore : IDisposable
 
         return bytes is null
             ? Problem("id", "This backup is no longer available.")
-            : SaveJson(bytes, basedOn, "by restoring a backup");
+            : SaveJson(bytes, basedOn, "by restoring a backup", review);
     }
 
-    public SaveResult Import(string json, string basedOn) => string.IsNullOrWhiteSpace(json)
-        ? Problem("config", "Choose a file containing proxy settings.")
-        : SaveJson(Encoding.UTF8.GetBytes(json), basedOn, "by importing a file");
+    public SaveResult Import(string json, string basedOn) => Import(json, basedOn, null);
 
-    private SaveResult SaveJson(byte[] bytes, string basedOn, string where) =>
+    internal SaveResult Import(string json, string basedOn, ChangeReview? review) => string.IsNullOrWhiteSpace(json)
+        ? Problem("config", "Choose a file containing proxy settings.")
+        : SaveJson(Encoding.UTF8.GetBytes(json), basedOn, "by importing a file", review);
+
+    private SaveResult SaveJson(byte[] bytes, string basedOn, string where, ChangeReview? review) =>
         ConfigJson.TryRead(bytes, out var config, out var error)
-            ? Save(config, basedOn, where)
+            ? Save(config, basedOn, where, review)
             : Problem("config", error);
 
     private SaveResult Problem(string field, string message) => new(Current, false, [new ConfigProblem(field, message)]);
 
-    public SaveResult Save(ProxyConfig config, string basedOn) => Save(config, basedOn, "in the admin page");
+    public SaveResult Save(ProxyConfig config, string basedOn) => Save(config, basedOn, "in the admin page", null);
 
-    private SaveResult Save(ProxyConfig config, string basedOn, string where)
+    internal SaveResult Save(ProxyConfig config, string basedOn, ChangeReview review) =>
+        Save(config, basedOn, "in the admin page", review);
+
+    private SaveResult Save(ProxyConfig config, string basedOn, string where, ChangeReview? review)
     {
         if (_sync.IsFollower)
         {
@@ -156,7 +163,11 @@ public sealed class ConfigStore : IDisposable
             lock (_lock)
             {
                 // Reconcile before checking the version, even if the next poll is a moment away.
-                Reconcile(_file.Read());
+                if (review?.Preview != true)
+                {
+                    Reconcile(_file.Read());
+                }
+
                 if (basedOn != _current.Version)
                 {
                     return new SaveResult(_current, Outdated: true, []);
@@ -169,13 +180,28 @@ public sealed class ConfigStore : IDisposable
                 }
 
                 var after = ConfigSnapshot.Create(tidy);
+                if (review is not null)
+                {
+                    // A restore must still have the exact contents the operator reviewed.
+                    if (review.ReviewedVersion is { } expected && expected != after.Version)
+                    {
+                        return new SaveResult(_current, Outdated: true, []);
+                    }
+
+                    if (review.Preview || (review.ReviewedVersion is null && review.NeedsConfirmation(_current.Config, tidy)))
+                    {
+                        return new SaveResult(_current, false, []) { Proposed = after };
+                    }
+                }
+
+                var previous = _current;
                 if (!Write(after, where))
                 {
                     Reconcile(_file.Read());
                     return new SaveResult(_current, Outdated: true, []);
                 }
 
-                return new SaveResult(after, Outdated: false, []);
+                return new SaveResult(after, Outdated: false, []) { Previous = previous };
             }
         }
         finally
@@ -364,4 +390,8 @@ public sealed class ConfigStore : IDisposable
 
 /// <param name="Current">The config in use after the call.</param>
 /// <param name="Outdated">True when somebody else changed the config first; nothing was saved.</param>
-public sealed record SaveResult(ConfigSnapshot Current, bool Outdated, IReadOnlyList<ConfigProblem> Problems);
+public sealed record SaveResult(ConfigSnapshot Current, bool Outdated, IReadOnlyList<ConfigProblem> Problems)
+{
+    internal ConfigSnapshot? Proposed { get; init; }
+    internal ConfigSnapshot? Previous { get; init; }
+}

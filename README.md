@@ -4,7 +4,7 @@ Visitors connect to this program, and it passes their requests on to the web ser
 
 - **Sites**: publishes any number of websites and APIs by host name, over HTTP and HTTPS, including WebSockets.
 - **Several servers per site**: shares the requests between them and skips servers that are down.
-- **Access**: only addresses in your list can connect. Rules block or allow clients, sites, paths and servers.
+- **Access** checks the client address, country and ordered rules for sites, paths and servers.
 - **Traffic log**: one line per request in a CSV file per day.
 - **Admin page**: shows live traffic and changes all settings, which take effect at once.
 
@@ -92,6 +92,24 @@ HyProxy verifies the certificate of every HTTPS backend when forwarding requests
 
 Older files with `acceptAnyCertificate: true` still load. This setting no longer disables certificate checks. A dashboard warning remains until you edit and save that site or remove the setting. Saving the site triggers a fresh health check when checks are enabled. Responses from probes using a previous TLS policy are discarded.
 
+### Several IIS VMs on HTTPS port 443
+
+Each VM can keep its own port 443. Point the public names at the HyProxy VM. Create a separate site in HyProxy for each name and use the corresponding IIS VM's **private destination** as its server. A destination that resolves back to HyProxy can create a loop.
+
+| Public website | HyProxy listener | Server in *Sites* | HTTPS binding on the IIS VM |
+| --- | --- | --- | --- |
+| `portal.example.com` | `10.0.0.5:443` | `https://portal-vm.internal.example.com:443` | `portal.example.com` on VM 1 |
+| `payroll.example.com` | `10.0.0.5:443` | `https://payroll-vm.internal.example.com:443` | `payroll.example.com` on VM 2 |
+
+Use your own names and addresses. With `sendOriginalHost` enabled, the backend connection goes to the private destination while the original website name is used for the HTTP Host header and TLS server name. Configure the [IIS HTTPS bindings](https://learn.microsoft.com/en-us/iis/configuration/system.applicationhost/sites/site/bindings/binding) and backend certificates for those names. HyProxy also needs a matching frontend certificate for each public name. The two hops can use different issuers.
+
+Before changing public DNS, check the following on an isolated staging deployment.
+
+1. Check the frontend certificates in *Certificates*. On each site, choose *Test* and verify the expected health page. Use a different recognizable response for each IIS site. Verify the VM's private name resolves directly to the intended server from HyProxy.
+2. Verify both public names against the staging proxy using a test client that can resolve them to its address. Confirm the certificate, site content and destination in *Traffic*. Check that visitors cannot reach the IIS servers directly and bypass HyProxy.
+3. Use *Access → Try it out* with representative known, private and unlisted addresses. Verify the client address actually seen by the proxy and confirm the expected country decision on each site.
+4. Export settings and check the current backup. Test a change and rollback on staging. Requests already forwarding retain their original policy. A new request crossing a route change can receive HTTP 503 before it reaches IIS. Verify that normal traffic resumes. For synchronized proxies check the database fingerprint, settings and local ports on each follower.
+
 ### Per-site limits and headers
 
 In *Sites → Edit → More settings*, set *Requests per minute per client IP*. Zero (the default) disables limiting. Counts use fixed UTC minutes on each proxy. A client over its limit gets HTTP 429 with `Retry-After`. Clients behind the same NAT share a quota. Backend retries count once. At 100,000 distinct limited site and client pairs in a minute, new pairs must wait until the next minute.
@@ -148,7 +166,36 @@ The admin page watches for this too. *Test* in the site's settings points it out
 
 If visitors reach the proxy through a firewall or router that replaces their address (NAT), the proxy sees only the address of that device. All visitors behind it are then allowed or refused together.
 
-**Rules** block or allow requests by client, site, path or server. They are checked from top to bottom, and the first match decides. Whatever no rule matches is allowed. *Try it out* on the same page shows what would happen to a request.
+**Trusted countries** can apply to one site or to every site. Both checks are off by default.
+
+- For one website, open *Sites → Edit → Trusted countries*. This list applies to all host names and paths that route to that site.
+- For every website, open *Access → Advanced settings*. With both checks enabled, a country must appear on both lists. For example, if the global list contains Canada and the US and the payroll site allows only Canada, US visitors cannot reach payroll.
+
+Turn on *Only allow trusted countries*, search by name or two-letter code, select at least one country and choose *Save*. Turning a check off keeps its selection. For independent lists on different websites, leave the global check off and set each site's list separately.
+
+**Reusable lists.** Open *Access → Country groups → Add country group*. Give the group a unique name and select its countries. Select one or more groups in the global or site editor. A list includes all countries in the selected groups plus any individual choices. The global and site checks still apply separately. Editing a group changes every list using it. Renaming also updates saved selections on disabled checks. Remove all references before deleting a group.
+
+For example, add `"countryGroups": [{"name":"Oceania","countries":["AU","NZ"]}]` at the top level of the JSON. Use `"requireTrustedCountry": true, "trustedCountryGroups": ["Oceania"], "trustedCountries": ["CA"]` on a website to allow Australia, New Zealand and Canada subject to the other access checks.
+
+**Several sites at once.** In *Sites → Apply access settings*, choose the target sites and either define a list or choose *Copy from site*. Review the before and after values and select *Apply changes* to save everything together. Turning off checks in bulk preserves each site's selections. Copying replaces the check and all saved selections, even when the source check is off.
+
+*Also copy site rules* adds the targets to rules that explicitly list the source site, including disabled rules. Rule order, all conditions and existing target rules stay in place. Global rules already apply everywhere. A rule restricted to servers needs the same matching servers and enabled states on each target, including at least one enabled match. If those differ, the entire copy is canceled. No server addresses or rate limits are copied.
+
+The *Sites* page shows the countries that pass the active lists and whether the global list, site list or both determine access. When a dashboard edit would leave a site with no country in common, HyProxy names the affected sites and asks for confirmation. Choose *Cancel* to keep editing or *Save anyway* to deny all visitors to those sites. A warning stays on the dashboard until the lists overlap or one check is turned off.
+
+HyProxy also warns when none of the allowed IP addresses or ranges maps to a country the site trusts. Check *Access → Who may connect* and the client addresses in *Traffic*. The default loopback addresses have no country. A matching IP and country still need to pass the site's access rules.
+
+With the filter on, only clients on the IP address list whose country is trusted can reach the site rules. Other countries and all unknown locations, including private and loopback addresses, receive HTTP 403 after the IP check and before any site rule, HTTPS redirect or forwarding. An Allow rule cannot override the country check. Changes apply on the next request, even on an open connection. The traffic log shows the reason for a denial. The local admin page stays accessible.
+
+Use *Access → Try it out* with a client IP and site URL to see the detected country and the current decision. An existing result refreshes after settings change. To test a draft, use *Sites → Add site* or *Edit*, expand *Test access with unsaved changes*, enter the client IP, verify the suggested URL and choose *Test access*. Use a single IP in standard notation, such as `10.0.0.25` or `2001:db8::1`. Both previews evaluate access policy without contacting IIS, testing redirects or checking server health. Draft tests do not save any changes.
+
+HyProxy looks up the directly connected IPv4 or IPv6 address offline and ignores forwarded headers for this check. IP location is approximate. If a VPN, CDN or firewall replaces the client IP, the lookup sees that device's address. **If HyProxy sees only a private address, trusted-only mode will block every request from that address.** Check the client IP in *Traffic* before enabling this mode.
+
+Use `requireTrustedCountry` (true or false) and `trustedCountries` (for example, `["CA", "GB"]`) at the top level of `config.json` for the global check or inside an entry in `sites` for that website. Sites without these fields keep their existing behavior. Older builds reject fields they do not recognize, so keep a backup before upgrading.
+
+Settings from the earlier preview retain an active trusted list. If the earlier preview excluded specific countries, HyProxy converts that policy to a trusted list of all remaining known countries. Review that list before switching over, since unknown and private addresses will also lose access. A legacy list excluding every country requires a manual decision. To stop all clients, use an empty `allowedClients` list and remove the legacy country fields. Invalid settings leave the last working configuration active when one is available.
+
+**Rules** block or allow requests by client, site, path or server after the address and country checks. They are checked from top to bottom, and the first match decides. Whatever no rule matches is allowed.
 
 When editing shared servers, review the listed changes to rule coverage before saving. A rule can still cover one site while losing another that moved to a new server. Cancel and adjust your rules first if the proposed coverage is wrong. If another administrator changes the same settings, reopen the editor to review the latest values.
 
@@ -163,7 +210,9 @@ List all of them in the site's settings and choose how to share the requests: ea
 
 ## Traffic log
 
-The files are in `C:\ProgramData\ReverseProxy\logs`, one per day: `traffic-2026-12-29.csv`. They contain the time, client, request, result, site, server, bytes received and sent, and duration. Files are deleted after 30 days, or earlier if they take up more than 5000 MB together. Both limits are under *Settings*.
+Daily CSV files such as `traffic-2026-12-29.csv` are in `C:\ProgramData\ReverseProxy\logs`. They contain the time, client, request, result, site, server, bytes received and sent, and duration. Files are deleted after 30 days, or earlier if they take up more than 5000 MB together. Both limits are under *Settings*.
+
+The last two columns are `country` (two-letter code, blank if unknown) and `denial_reason` (`addressList`, `globalCountry`, `siteCountry`, `accessRule`, `rateLimit` or blank). HyProxy starts a new numbered part when the day's existing file uses the older header. Earlier records stay unchanged.
 
 HyProxy checks both limits at startup, every ten minutes and when opening a new file. Checks continue while the proxy is idle or file logging is off. A file held open by another application may have to wait for the next check.
 
@@ -176,8 +225,9 @@ In Excel, open the files with *Data*, *From Text/CSV*. If Excel refuses today's 
 Sessions expire after one hour without operator activity and after 12 hours in all cases. Automatic refreshes alone do not extend a session. Five consecutive failed sign-in or current-password checks for one account trigger a one-minute wait for that account. A successful check or 15 minutes without a failure clears its count. Each proxy also limits total password checks across all accounts to 30 in a rolling minute.
 
 - **Traffic** shows counts for ten minutes, one hour or 24 hours. The longer views also show HTTP request count, mean duration and bytes transferred. History uses fixed intervals in memory and resets on service restart. CSV files remain available independently.
-- **Accounts** lets the built-in `admin` create or remove named administrators. Each can view traffic, edit settings and change their own password. A removed account loses access immediately. The latest 200 dashboard actions are kept locally. Use *Refresh* to update the list. Manual file edits appear in the Windows event log separately.
-- **Settings → Configuration history** exports JSON and restores or imports a full set of settings, including ports. Review the file first. A stale replacement is rejected. The previous file is backed up locally. Credentials, certificates, audit and traffic data are excluded. Back up `admin-password.json`, `admin-accounts.json` and `admin-audit.json` separately with administrator-only access.
+- **Traffic by country** totals all websites for the chart period. Allowed counts forwarded requests and redirects, including responses with error status from IIS. Denied counts policy blocks, rate limits and every refused connection, including repeats omitted from the detailed logs. Other outcomes are excluded. In *Latest requests*, combine website, country and denial reason filters. Requests denied before routing have no site. Private or unmapped addresses appear under *Unknown*.
+- **Accounts** lets the built-in `admin` create or remove named administrators. Each can view traffic, edit settings and change their own password. A removed account loses access immediately. The latest 200 dashboard actions are kept locally. Expand *Country changes* to see the previous and new global, site and group selections on successful saves, imports and restores. Use *Refresh* to update the list. Manual edits and synchronization appear separately in the event log.
+- **Settings → Configuration history** exports JSON and restores or imports a full set of settings, including ports. Choose *Show backups → Restore* to compare a specific backup with the active version. The same comparison opens for *Import JSON*. Check the country lists, IPs, rules, routes, server and health settings, limits, logging and ports. Custom header values and probe query strings stay hidden in comparisons. Older backups can switch off restrictions that were added later. Cancel to keep the active settings or confirm to replace them and keep a local backup. A change to either version requires a fresh review. Credentials, certificates, audit and traffic data are excluded. Back up `admin-password.json`, `admin-accounts.json` and `admin-audit.json` separately with administrator-only access.
 - **Multiple servers** can share settings using one publisher and read-only followers. See [synchronization setup](docs/sync.md). Each machine keeps local ports, certificates, credentials and counters. The default is standalone.
 - **Reloads** keep requests already forwarding on their chosen settings. A request caught between routing versions can briefly receive HTTP 503. Check *Events* if that persists.
 - **Settings** shows configured and active ports separately. When a replacement port is busy, the proxy can keep its previous listener. HTTPS redirects follow the active listener on the incoming address. If none is available, visitors receive HTTP 503. Swapping ports can briefly interrupt new connections.
@@ -254,6 +304,25 @@ The proxy writes important events to the Windows *Application* log under the sou
 - Visitors can use TLS 1.2 and, from Windows Server 2022 on, TLS 1.3. Older encryption is refused.
 - It forwards web traffic only: no remote desktop, databases or mail.
 - It contains .NET, ASP.NET Core and YARP, copyright .NET Foundation and Contributors, under the MIT license.
+- The executable includes the [user-country database](https://github.com/sapics/ip-location-db#country) under [PDDL 1.0](https://opendatacommons.org/licenses/pddl/1-0/) and the [MaxMind.Db reader](https://github.com/maxmind/MaxMind-DB-Reader-dotnet) under Apache 2.0. The admin server provides a [copy of the license](http://localhost:9900/MaxMind.Db.LICENSE.txt) on its configured port. The database is offline. Updates are optional and manual.
+
+## Verify and update the country database
+
+*Settings → Country database* shows the running source, build date, age and SHA-256. *Access → Advanced settings* shows the date, age and a short fingerprint. To update without rebuilding the executable, obtain the combined IPv4 and IPv6 `user-country.mmdb` from [ip-location-db](https://github.com/sapics/ip-location-db#country) and the [expected SHA-256](https://github.com/sapics/ip-location-db/releases/download/checksum/user-country.mmdb.sha256) from a trusted source. Use the expected digest supplied for this release. Computing a hash from the downloaded file alone cannot establish its origin.
+
+From an administrator console in the installation folder, run the following commands. If the service uses a custom data folder, supply the same `--data <folder>` on every command.
+
+```powershell
+.\ReverseProxy.exe country-db
+$expected = Read-Host 'Expected SHA-256 (64 hex digits)'
+.\ReverseProxy.exe country-db --file 'C:\Staging\user-country.mmdb' --sha256 $expected
+if ($LASTEXITCODE -ne 0) { throw 'Country update failed' }
+.\ReverseProxy.exe country-db
+```
+
+The command checks the digest, file format, date, network records, supported country codes and sample IPv4, IPv6 and private addresses. A rejected update leaves existing data in place. A successful update writes `country-db.bin` in the local data folder. The CLI reports the database for the **next start**. Restart HyProxy during a maintenance window and compare the active fingerprint in Settings. The override persists across executable upgrades. For [synchronized proxies](docs/sync.md), coordinate updates on every machine.
+
+To return to the bundled data, run `.\ReverseProxy.exe country-db-reset` and restart. If an installed update fails verification on startup, lookups return unknown and every enabled country check denies access. The local admin page still works. Repair the update or reset it. Keep the data folder writable only by authorized administrators and the service.
 
 ## Build it from the source code
 
@@ -269,6 +338,8 @@ Copy-Item docs dist/ReverseProxy -Recurse -Force
 ```
 
 `dist/ReverseProxy` then has everything `install.ps1` needs. The version number is in `Directory.Build.props`.
+
+To refresh the bundled country data, download the combined IPv4 and IPv6 `user-country.mmdb` from [ip-location-db](https://github.com/sapics/ip-location-db#country). Compare `Get-FileHash` with the [publisher's SHA-256 checksum](https://github.com/sapics/ip-location-db/releases/download/checksum/user-country.mmdb.sha256) before replacing `src/ReverseProxy/Access/user-country.mmdb`. Rebuild and run `CountryTests` and the browser checks. The current snapshot is dated 2026-12-25 with SHA-256 `de7425ccfdaebff2576050f855079368be869365b1ac87359d783bfbe46804db`.
 
 To run the tests:
 
@@ -291,7 +362,7 @@ pwsh -NoProfile -File .agents/skills/hyproxy-test/scripts/verify.ps1
 
 The verification script runs Release tests, Node tests, PowerShell tests and an Edge smoke test against a temporary loopback service. The PowerShell tests simulate upgrade and rollback failures and certificate enrollment using isolated folders and test doubles. To focus on one area, append `-Suite JavaScript`, `-Suite Browser`, `-Suite PowerShell` or `-Suite DotNet -Filter 'FullyQualifiedName~RoutingTests'`. CI runs `-Suite LinuxTimeout` separately on Linux for the TCP backlog test that Windows skips.
 
-The suite includes a short four-client loopback run that checks request and response headers across repeated settings changes. To measure a longer run in isolation, set `HYPROXY_LOAD_SECONDS` to 3–300 seconds.
+The suite includes two four-client loopback runs. One checks header consistency during repeated edits. The other alternates site and global country checks while keeping a protected path closed. It verifies backend dispatch counts, denial reasons, group membership and unknown-country totals. To measure longer runs in isolation, set `HYPROXY_LOAD_SECONDS` to 3–300 seconds per test.
 
 ```powershell
 $env:HYPROXY_LOAD_SECONDS = '30'
@@ -299,7 +370,15 @@ dotnet test ReverseProxy.slnx -c Release --filter 'FullyQualifiedName~TrafficRel
 Remove-Item Env:HYPROXY_LOAD_SECONDS
 ```
 
-Compare runs on the same machine. The report separates successful requests from reload responses (HTTP 503) and gives successful requests per second, median and 95th percentile latency (capped at one second) and sampled working set. Memory includes the test host, clients and backend. This test disables CSV logging.
+Compare runs on the same machine. The report separates successful requests from policy denials and reload responses (HTTP 503). It gives successful requests per second, median and 95th percentile successful request latency (capped at one second) and sampled working set. Memory includes the test host, clients and backend. Both runs disable CSV logging.
+
+**Optional IIS Express check on Windows.** The regular suite tests two HTTPS sites with temporary origins and high ports. To repeat it with two [IIS Express 10](https://www.microsoft.com/en-us/download/details.aspx?id=48264) sites and literal port 443, first confirm that port 443 is free on `127.0.0.1`, `127.0.0.2` and `127.0.0.3`. Run from a checkout in PowerShell 7.2 or later.
+
+```powershell
+pwsh -NoProfile -File tests/scripts/verify-iis.ps1 -IisExpressPath 'C:\Program Files\IIS Express\iisexpress.exe'
+```
+
+The script starts two temporary IIS Express processes with separate loopback HTTP ports. Two in-process TLS endpoints accept HyProxy's HTTPS connections and relay the HTTP bytes to those sites. Test clients trust their temporary certificates only in the test process. The check exercises certificate selection, backend SNI, health checks, per-site restrictions, rejection of a wrong-name certificate and recovery. It leaves existing IIS sites, machine trust and HTTPS bindings alone. Native Windows Server IIS bindings, DNS, firewalls and VM connectivity still require a staging check.
 
 To build a checked ZIP and SHA-256 file in `dist`, run the following from the source checkout. The script derives the version from `Directory.Build.props`, runs `version`, `init`, `check` and `show` on the packaged executable with isolated settings and verifies each ZIP entry. It preserves existing packages.
 

@@ -67,11 +67,14 @@ internal sealed class ConfigPublisher(ILogger log)
         var changes = new List<string>();
         Compare("site", before.Sites, after.Sites, site => site.Name);
         Compare("rule", before.Rules, after.Rules, rule => rule.Name);
-        if (!SameJson(before.AllowedClients, after.AllowedClients))
+        Compare("country group", before.CountryGroups, after.CountryGroups, group => group.Name);
+        CompareEntries("trusted country groups", before.TrustedCountryGroups, after.TrustedCountryGroups);
+        CompareEntries("allowed addresses", before.AllowedClients, after.AllowedClients);
+        CompareEntries("trusted countries", before.TrustedCountries, after.TrustedCountries);
+
+        if (before.RequireTrustedCountry != after.RequireTrustedCountry)
         {
-            var added = after.AllowedClients.Except(before.AllowedClients).Select(entry => $"+{entry}");
-            var removed = before.AllowedClients.Except(after.AllowedClients).Select(entry => $"-{entry}");
-            changes.Add($"allowed addresses {string.Join(" ", added.Concat(removed))}".TrimEnd());
+            changes.Add(after.RequireTrustedCountry ? "trusted country check enabled" : "trusted country check disabled");
         }
 
         if (before.Listen != after.Listen)
@@ -85,6 +88,16 @@ internal sealed class ConfigPublisher(ILogger log)
         }
 
         return changes.Count > 0 ? string.Join(", ", changes) : "order only";
+
+        void CompareEntries(string kind, IReadOnlyList<string> old, IReadOnlyList<string> now)
+        {
+            if (!old.SequenceEqual(now))
+            {
+                var added = now.Except(old).Select(entry => $"+{entry}");
+                var removed = old.Except(now).Select(entry => $"-{entry}");
+                changes.Add($"{kind} {string.Join(" ", added.Concat(removed))}".TrimEnd());
+            }
+        }
 
         void Compare<T>(string kind, IReadOnlyList<T> old, IReadOnlyList<T> now, Func<T, string> name)
         {

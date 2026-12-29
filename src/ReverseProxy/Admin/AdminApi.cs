@@ -5,11 +5,11 @@ using ReverseProxy.Hosting;
 namespace ReverseProxy.Admin;
 
 /// <summary>The authenticated API alongside account and session management.</summary>
-internal sealed class AdminApi(ProxyServer server, TimeProvider time)
+internal sealed class AdminApi(ProxyServer server, TimeProvider time, AccountApi accounts)
 {
     public void Map(IEndpointRouteBuilder routes)
     {
-        new ConfigApi(server.Store).Map(routes);
+        new ConfigApi(server.Store, accounts).Map(routes);
         new DiagnosticsApi(server.Store).Map(routes);
         var status = new StatusApi(server, time);
         routes.MapGet("/api/live", status.Live);

@@ -43,8 +43,9 @@ public class AdminPageTests
             (HttpMethod.Get, "/api/config/history"), (HttpMethod.Get, "/api/config/export"),
             (HttpMethod.Post, "/api/config/import"), (HttpMethod.Post, "/api/config/restore"),
             (HttpMethod.Get, "/api/live"), (HttpMethod.Get, "/api/events"), (HttpMethod.Get, "/api/config"), (HttpMethod.Put, "/api/config"),
-            (HttpMethod.Get, "/api/certificates"), (HttpMethod.Post, "/api/password"), (HttpMethod.Post, "/api/test-server"),
-            (HttpMethod.Post, "/api/test-access"), (HttpMethod.Post, "/api/sign-out"), (HttpMethod.Get, "/API/Live"), (HttpMethod.Get, "/api/unknown"),
+            (HttpMethod.Get, "/api/certificates"), (HttpMethod.Get, "/api/countries"), (HttpMethod.Post, "/api/password"), (HttpMethod.Post, "/api/test-server"),
+            (HttpMethod.Post, "/api/test-access"), (HttpMethod.Post, "/api/test-site-access"), (HttpMethod.Post, "/api/sign-out"),
+            (HttpMethod.Get, "/API/Live"), (HttpMethod.Get, "/api/unknown"),
         ];
         foreach (var (method, path) in calls)
         {
@@ -160,6 +161,220 @@ public class AdminPageTests
         var live = await GetAsync(browser, "/api/live");
         Assert.Equal("standalone", (string?)live["sync"]!["role"]);
         Assert.Equal(96, live["metrics"]!["day"]!["counts"]!.AsArray().Count);
+    }
+
+    [Theory]
+    [InlineData("import")]
+    [InlineData("restore")]
+    public async Task Reviewing_an_older_config_shows_lost_restrictions_and_confirms_only_that_replacement(string operation)
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var site = TestProxy.Site("payroll", backend.Address) with
+        {
+            RequireTrustedCountry = true, TrustedCountries = ["US"], HealthCheck = new() { Enabled = false },
+            RequestHeaders = new Dictionary<string, string> { ["X-Office"] = "private-header-value" },
+        };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(site) with
+        {
+            RequireTrustedCountry = true, TrustedCountries = ["US", "GB"],
+        });
+        var store = proxy.Server.Store;
+        var before = store.Current;
+        var original = await File.ReadAllBytesAsync(proxy.Server.Paths.Config, Token);
+        var url = "/api/config/" + operation;
+        using var stranger = Browser(proxy);
+        using var unauthorized = await stranger.PostAsync(url + "/preview", null, Token);
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+
+        using var browser = await SignInAsync(proxy);
+        var legacy = (await GetAsync(browser, "/api/config/export")).AsObject();
+        var oldSite = legacy["sites"]![0]!.AsObject();
+        foreach (var section in new[] { legacy, oldSite })
+        {
+            section.Remove("requireTrustedCountry");
+            section.Remove("trustedCountries");
+        }
+
+        var body = new JsonObject { ["basedOn"] = before.Version };
+        async Task SetCandidateAsync()
+        {
+            if (operation == "import")
+            {
+                body["json"] = legacy.ToJsonString();
+                return;
+            }
+
+            const string id = "config-20251201-153030-125.json";
+            body["id"] = id;
+            var backups = Directory.CreateDirectory(proxy.Server.Paths.Backups);
+            await File.WriteAllTextAsync(Path.Combine(backups.FullName, id), legacy.ToJsonString(), Token);
+        }
+
+        async Task<JsonNode> SendAsync(HttpStatusCode expected, bool preview = false)
+        {
+            using var response = await browser.PostAsJsonAsync(preview ? url + "/preview" : url, body, Token);
+            Assert.Equal(expected, response.StatusCode);
+            return JsonNode.Parse(await response.Content.ReadAsStringAsync(Token))!;
+        }
+
+        oldSite["trustedCountries"] = new JsonArray("GB", "QZ");
+        await SetCandidateAsync();
+        var invalid = await SendAsync(HttpStatusCode.BadRequest, preview: true);
+        Assert.Equal("sites[0].trustedCountries[1]", (string?)invalid["problems"]![0]!["field"]);
+        oldSite.Remove("trustedCountries");
+        await SetCandidateAsync();
+        var history = store.History();
+        var review = await SendAsync(HttpStatusCode.OK, preview: true);
+        var changes = review["changes"]!.AsArray();
+        Assert.Contains(changes, item => (string?)item!["name"] == "Global trusted countries" && (string?)item["before"] == "GB, US");
+        Assert.Contains(changes, item => (string?)item!["name"] == "payroll · Trusted countries" && (string?)item["before"] == "US");
+        Assert.All(changes, item => Assert.Equal("Off", (string?)item!["after"]));
+        Assert.Empty(review["unavailable"]!.AsArray());
+        Assert.Empty(review["warnings"]!.AsArray());
+        Assert.DoesNotContain("private-header-value", review.ToJsonString());
+        var pending = await SendAsync(HttpStatusCode.UnprocessableEntity);
+        Assert.True(JsonNode.DeepEquals(review, pending["review"]));
+        Assert.Same(before, store.Current);
+        Assert.Equal(history, store.History());
+        Assert.Equal(original, await File.ReadAllBytesAsync(proxy.Server.Paths.Config, Token));
+
+        var reviewed = review["reviewedVersion"]!.GetValue<string>();
+        body["reviewedVersion"] = reviewed;
+        legacy["log"]!["keepDays"] = 7;
+        await SetCandidateAsync();
+        await SendAsync(HttpStatusCode.Conflict);
+        Assert.Same(before, store.Current);
+        legacy["log"]!["keepDays"] = before.Config.Log.KeepDays;
+        await SetCandidateAsync();
+        var saved = await SendAsync(HttpStatusCode.OK);
+        Assert.Equal(reviewed, (string?)saved["version"]);
+        Assert.False(store.Current.Config.RequireTrustedCountry);
+        Assert.False(Assert.Single(store.Current.Config.Sites).RequireTrustedCountry);
+        await SendAsync(HttpStatusCode.Conflict); // The active version has changed since the review.
+        Assert.Empty(backend.Requests);
+        Assert.Empty(backend.Probes);
+    }
+
+    [Fact]
+    public async Task Country_audit_tracks_committed_saves_imports_and_restores_and_keeps_older_entries()
+    {
+        const string oldAudit = """[{"time":"2025-02-01T08:00:00Z","name":"operator","action":"Earlier action"}]""";
+        await using var backend = await TestBackend.StartAsync();
+        var site = TestProxy.Site("payroll", backend.Address) with { HealthCheck = new() { Enabled = false } };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(site),
+            prepare: folder => File.WriteAllText(Path.Combine(folder.FullName, "admin-audit.json"), oldAudit));
+        using var browser = await SignInAsync(proxy);
+        var store = proxy.Server.Store;
+        var group = new CountryGroupConfig { Name = "Office", Countries = ["US"] };
+        var restricted = site with
+        {
+            RequireTrustedCountry = true, TrustedCountryGroups = [group.Name],
+            RequestHeaders = new Dictionary<string, string> { ["X-Office"] = "private-old-header" },
+        };
+        var config = store.Current.Config with
+        {
+            CountryGroups = [group], RequireTrustedCountry = true, TrustedCountryGroups = [group.Name],
+            Sites = [restricted],
+        };
+        var save = new { config, basedOn = store.Current.Version };
+        using var saved = await browser.PutAsJsonAsync("/api/config", save, ConfigJson.Options, Token);
+        saved.EnsureSuccessStatusCode();
+        var savedVersion = store.Current.Version;
+        using var stale = await browser.PutAsJsonAsync("/api/config", save, ConfigJson.Options, Token);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+        var replacement = config with
+        {
+            CountryGroups = [group with { Countries = ["AU"] }],
+            Rules = [new() { Name = "Unrelated rule", Paths = ["/staff"] }],
+            Log = new() { KeepDays = 7 },
+            Sites = [restricted with { RequestHeaders = new Dictionary<string, string> { ["X-Office"] = "private-new-header" } }],
+        };
+        async Task ReviewAndApplyAsync(string operation, JsonObject request)
+        {
+            var endpoint = "/api/config/" + operation;
+            request["basedOn"] = store.Current.Version;
+            var review = await PostAsync(browser, endpoint + "/preview", request);
+            var access = review["changes"]!.AsArray();
+            var other = review["settingsChanges"]!.AsArray();
+            Assert.Contains(access, item => (string?)item!["name"] == "Country group · Office");
+            Assert.Contains(access, item => (string?)item!["name"] == "Access rule 1");
+            Assert.DoesNotContain(access, item => (string?)item!["name"] == "Days to keep logs");
+            Assert.Contains(other, item => (string?)item!["name"] == "Days to keep logs");
+            Assert.Contains(other, item => (string?)item!["name"] == "payroll · Request header X-Office"
+                && (string?)item["after"] == "Changed · hidden");
+            Assert.DoesNotContain("private-", review.ToJsonString());
+            using var pending = await browser.PostAsJsonAsync(endpoint, request, Token);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, pending.StatusCode);
+            request["reviewedVersion"] = review["reviewedVersion"]!.GetValue<string>();
+            using var confirmed = await browser.PostAsJsonAsync(endpoint, request, Token);
+            confirmed.EnsureSuccessStatusCode();
+        }
+
+        await ReviewAndApplyAsync("import", new JsonObject { ["json"] = JsonSerializer.Serialize(replacement, ConfigJson.Options) });
+        var id = store.History()[0].Id;
+        await ReviewAndApplyAsync("restore", new JsonObject { ["id"] = id });
+        Assert.Equal(savedVersion, store.Current.Version);
+        var audit = (await GetAsync(browser, "/api/accounts"))["audit"]!;
+        Assert.Null(audit["problem"]);
+        var items = audit["items"]!.AsArray();
+        Assert.Equal(["Restored settings from a backup", "Imported settings", "Saved settings", "Signed in", "Earlier action"],
+            items.Select(item => (string?)item!["action"]));
+        Assert.Null(items[4]!["countryChanges"]);
+        foreach (var (index, from, to) in new[] { (0, "AU", "US"), (1, "US", "AU"), (2, "Group absent", "US") })
+        {
+            Assert.Equal("admin", (string?)items[index]!["name"]);
+            var changes = items[index]!["countryChanges"]!.AsArray();
+            Assert.Contains(changes, item => (string?)item!["name"] == "Country group · Office"
+                && (string?)item["before"] == from && (string?)item["after"] == to);
+            Assert.Contains(changes, item => (string?)item!["name"] == "Global trusted countries");
+            Assert.Contains(changes, item => (string?)item!["name"] == "payroll · Trusted countries");
+        }
+
+        var disk = await File.ReadAllTextAsync(Path.Combine(proxy.Folder, "admin-audit.json"), Token);
+        Assert.True(JsonNode.DeepEquals(items, JsonNode.Parse(disk)));
+        Assert.DoesNotContain("Unrelated rule", disk);
+        Assert.DoesNotContain("X-Office", disk);
+        Assert.DoesNotContain("private-", disk);
+        Assert.DoesNotContain(TestProxy.Password, disk);
+        Assert.DoesNotContain(browser.DefaultRequestHeaders.Authorization!.Parameter!, disk);
+    }
+
+    [Fact]
+    public async Task New_country_conflicts_need_confirmation_and_warnings_survive_unrelated_edits()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var payroll = TestProxy.Site("payroll", backend.Address) with { RequireTrustedCountry = true, TrustedCountries = ["GB"] };
+        var portal = TestProxy.Site("portal", backend.Address);
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(payroll, portal));
+        using var browser = await SignInAsync(proxy);
+        var store = proxy.Server.Store;
+        var before = store.Current;
+        var proposed = before.Config with { RequireTrustedCountry = true, TrustedCountries = ["US"] };
+        async Task<JsonNode> SaveAsync(ProxyConfig config, HttpStatusCode expected, string? reviewedVersion = null)
+        {
+            var body = new { config, basedOn = store.Current.Version, reviewedVersion };
+            using var response = await browser.PutAsJsonAsync("/api/config", body, ConfigJson.Options, Token);
+            Assert.Equal(expected, response.StatusCode);
+            return JsonNode.Parse(await response.Content.ReadAsStringAsync(Token))!;
+        }
+
+        var review = (await SaveAsync(proposed, HttpStatusCode.UnprocessableEntity))["review"]!;
+        Assert.Equal("payroll", (string?)Assert.Single(review["unavailable"]!.AsArray()));
+        var warnings = review["warnings"]!.AsArray().Select(item => (string)item!).ToArray();
+        Assert.Contains(warnings, message => message.Contains("payroll") && message.Contains("no countries in common"));
+        Assert.Contains(warnings, message => message.Contains("portal") && message.Contains("No allowed IP address"));
+        var reviewed = review["reviewedVersion"]!.GetValue<string>();
+        await SaveAsync(proposed with { TrustedCountries = ["FR"] }, HttpStatusCode.Conflict, reviewed);
+        Assert.Same(before, store.Current);
+        Assert.Empty(store.History());
+        var saved = await SaveAsync(proposed, HttpStatusCode.OK, reviewed);
+        Assert.Equal(reviewed, (string?)saved["version"]);
+        await SaveAsync(proposed with { Log = new() { KeepDays = 7 } }, HttpStatusCode.OK);
+        Assert.Equal(7, store.Current.Config.Log.KeepDays);
+        var notices = (await GetAsync(browser, "/api/live"))["notices"]!.AsArray();
+        Assert.All(warnings, message => Assert.Contains(notices, item => (string?)item!["level"] == "warning"
+            && (string?)item["page"] == "access" && (string?)item["text"] == message));
     }
 
     [Theory]
@@ -368,6 +583,147 @@ public class AdminPageTests
         Assert.Equal((false, "Connection refused: nothing is listening on that port."), await TestAsync($"http://127.0.0.1:{TestPorts.Next()}"));
         Assert.Contains("own admin page", (await TestAsync($"http://localhost:{proxy.AdminPort}")).Item2);
         Assert.StartsWith("Enter the server's address", (await TestAsync("nonsense://")).Item2);
+    }
+
+    [Fact]
+    public async Task Country_preview_explains_the_first_restriction_without_contacting_a_server()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var config = TestProxy.Config(TestProxy.Site("intranet", backend.Address));
+        await using var proxy = await TestProxy.StartAsync(config with
+        {
+            Listen = config.Listen with { Address = "127.0.0.1" },
+            AllowedClients = ["127.0.0.1", "8.8.8.8", "1.0.0.1"],
+            RequireTrustedCountry = true,
+            TrustedCountries = ["US"],
+            Sites = [config.Sites[0] with { HealthCheck = new() { Enabled = false } }],
+        });
+        using var browser = await SignInAsync(proxy);
+        var list = await GetAsync(browser, "/api/countries");
+        Assert.Contains("US", list["codes"]!.AsArray().Select(item => (string?)item));
+        Assert.True(DateOnly.TryParseExact((string?)list["updated"], "yyyy-MM-dd", out _));
+        Task<JsonNode> PreviewAsync(string client) => PostAsync(browser, "/api/test-access", new { client, url = "intranet.example.com" });
+        var trusted = await PreviewAsync("8.8.8.8");
+        Assert.True((bool)trusted["allowed"]!);
+        Assert.Equal("US", (string?)trusted["country"]);
+        var blocked = await PreviewAsync("1.0.0.1");
+        Assert.False((bool)blocked["allowed"]!);
+        Assert.Equal("AU", (string?)blocked["country"]);
+        Assert.Equal("Country AU is outside the trusted list.", (string?)blocked["message"]);
+        var outside = await PreviewAsync("8.8.4.4");
+        Assert.False((bool)outside["allowed"]!);
+        Assert.Equal("US", (string?)outside["country"]);
+        Assert.Contains("not in the list", (string?)outside["message"]);
+        var local = await PreviewAsync("127.0.0.1");
+        Assert.Null(local["country"]);
+        Assert.False((bool)local["allowed"]!);
+        Assert.Equal("Only trusted countries are allowed and this address has no known country.", (string?)local["message"]);
+        Assert.Empty(proxy.Server.Monitor.After(0, 10));
+        Assert.Empty(backend.Requests);
+    }
+
+    [Fact]
+    public async Task Site_preview_checks_the_unsaved_site_and_renamed_rule_references_without_publishing_or_sending_requests()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var root = TestProxy.Site("portal", backend.Address) with { HealthCheck = new() { Enabled = false } };
+        var accounts = root with { Name = "accounts", Path = "/accounts" };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(root, accounts) with
+        {
+            AllowedClients = ["8.8.8.8", "1.0.0.1", "127.0.0.1", "2001:4860:4860::8888"],
+            Rules = [new() { Name = "Private", Sites = [accounts.Name], Paths = ["/reports/private"] }],
+        });
+        using var browser = await SignInAsync(proxy);
+        var store = proxy.Server.Store;
+        var before = store.Current;
+        var file = await File.ReadAllBytesAsync(proxy.Server.Paths.Config, Token);
+        var draft = before.Config with
+        {
+            Sites = [root, accounts with { Name = "payroll", Path = "reports/", RequireTrustedCountry = true, TrustedCountries = [" us "] }],
+            Rules = [before.Config.Rules[0] with { Sites = ["payroll"] }],
+        };
+        const string url = "https://portal.example.com/reports";
+        async Task<JsonNode> PreviewAsync(string client, string path = "")
+        {
+            var body = new { client, url = url + path, config = draft, basedOn = before.Version, siteIndex = 1 };
+            using var response = await browser.PostAsJsonAsync("/api/test-site-access", body, ConfigJson.Options, Token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return JsonNode.Parse(await response.Content.ReadAsStringAsync(Token))!;
+        }
+
+        var allowed = await PreviewAsync("::ffff:8.8.8.8");
+        Assert.True((bool)allowed["allowed"]!);
+        Assert.Equal("US", (string?)allowed["country"]);
+        Assert.Contains("payroll", (string?)allowed["message"]);
+        var restricted = await PreviewAsync("1.0.0.1");
+        Assert.False((bool)restricted["allowed"]!);
+        Assert.Equal("AU", (string?)restricted["country"]);
+        Assert.Contains("payroll", (string?)restricted["message"]);
+        var local = await PreviewAsync("127.0.0.1");
+        Assert.False((bool)local["allowed"]!);
+        Assert.Null(local["country"]);
+        var rule = await PreviewAsync("2001:4860:4860::8888", "/private");
+        Assert.False((bool)rule["allowed"]!);
+        Assert.Contains("Private", (string?)rule["message"]);
+
+        var live = await PostAsync(browser, "/api/test-access", new { client = "1.0.0.1", url });
+        Assert.True((bool)live["allowed"]!);
+        Assert.Contains("portal", (string?)live["message"]);
+        Assert.Same(before, store.Current);
+        Assert.Equal(file, await File.ReadAllBytesAsync(proxy.Server.Paths.Config, Token));
+        Assert.Empty(store.History());
+        Assert.Empty(proxy.Server.Monitor.After(0, 10));
+        Assert.Empty(backend.Requests);
+        Assert.Empty(backend.Probes);
+    }
+
+    [Fact]
+    public async Task Site_preview_rejects_invalid_settings_wrong_sites_and_stale_drafts()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var root = TestProxy.Site("portal", backend.Address) with { HealthCheck = new() { Enabled = false } };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(root));
+        using var browser = await SignInAsync(proxy);
+        var before = proxy.Server.Store.Current;
+        var site = root with { Name = "payroll", Path = "/payroll" };
+        var draft = before.Config with { Sites = [root, site] };
+        var body = new { client = "127.0.0.1", url = "portal.example.com/payroll", config = draft, basedOn = before.Version, siteIndex = 1 };
+
+        async Task<string?> InvalidAsync(object input, string field)
+        {
+            using var response = await browser.PostAsJsonAsync("/api/test-site-access", input, ConfigJson.Options, Token);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var answer = JsonNode.Parse(await response.Content.ReadAsStringAsync(Token))!;
+            Assert.Equal(field, (string?)answer["problems"]![0]!["field"]);
+            return (string?)answer["message"];
+        }
+
+        await InvalidAsync(body with { siteIndex = -1 }, "siteIndex");
+        await InvalidAsync(body with { siteIndex = 2 }, "siteIndex");
+        await InvalidAsync(body with { url = "ftp://portal.example.com/payroll" }, "url");
+        await InvalidAsync(body with { url = "elsewhere.example.com" }, "url");
+        var wrongSite = await InvalidAsync(body with { url = "portal.example.com/" }, "url");
+        Assert.Contains("portal", wrongSite);
+        Assert.Contains("payroll", wrongSite);
+        var invalid = draft with { Sites = [root, site with { RequireTrustedCountry = true }] };
+        await InvalidAsync(body with { config = invalid }, "sites[1].trustedCountries");
+        var brokenRule = draft with { Rules = [new() { Name = "Private", Sites = ["removed"] }] };
+        await InvalidAsync(body with { config = brokenRule }, "rules[0].sites[0]");
+
+        foreach (var client in new[] { "010.0.0.1", "8.8", "1", "8.8.8.8/32", "8.8.8.8-8.8.8.8", "[::1]", "fe80::1%2" })
+        {
+            await InvalidAsync(body with { client = client }, "client");
+            using var live = await browser.PostAsJsonAsync("/api/test-access", new { client, body.url }, Token);
+            Assert.Equal(HttpStatusCode.BadRequest, live.StatusCode);
+        }
+
+        Assert.Same(before, proxy.Server.Store.Current);
+        proxy.Change(config => config with { TrustedCountries = ["GB"] });
+        var updated = proxy.Server.Store.Current;
+        using var stale = await browser.PostAsJsonAsync("/api/test-site-access", body, ConfigJson.Options, Token);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Same(updated, proxy.Server.Store.Current);
+        Assert.Empty(backend.Requests);
     }
 
     [Fact]

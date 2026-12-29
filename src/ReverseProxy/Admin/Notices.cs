@@ -1,3 +1,4 @@
+using ReverseProxy.Access;
 using ReverseProxy.Config;
 using ReverseProxy.Hosting;
 using ReverseProxy.Tls;
@@ -16,7 +17,14 @@ internal static class Notices
         var errors = new List<Notice>();
         var warnings = new List<Notice>();
         var infos = new List<Notice>();
-        var config = (snapshot ?? server.Store.Current).Config;
+        snapshot ??= server.Store.Current;
+        var config = snapshot.Config;
+        if (CountryDatabase.Version.Problem is { } databaseError)
+        {
+            errors.Add(new Notice("error", databaseError, "settings"));
+        }
+
+        warnings.AddRange(snapshot.Active.CountryWarnings.Select(message => new Notice("warning", message, "access")));
 
         foreach (var port in server.Ports.Where(port => port.Problem is not null))
         {
@@ -86,7 +94,11 @@ internal static class Notices
             warnings.Add(new Notice("warning", $"{server.TrafficLog.WriteFailures} traffic records could not be confirmed written to disk.", "settings"));
         }
 
-        if (config.Sites.Count > 0 && config.AllowedClients.All(entry => entry is "127.0.0.1" or "::1"))
+        if (config.Sites.Count > 0 && config.AllowedClients.Count == 0)
+        {
+            warnings.Add(new Notice("warning", "The allowed IP list is empty. No visitor can connect to any website.", "access"));
+        }
+        else if (config.Sites.Count > 0 && config.AllowedClients.All(entry => entry is "127.0.0.1" or "::1"))
         {
             infos.Add(new Notice("info", "Only this server itself can connect to the proxy. Add the addresses of your visitors to let them in.", "access"));
         }

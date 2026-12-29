@@ -29,7 +29,17 @@ Variables set in an interactive shell only affect programs launched from that sh
 
 ## What is shared
 
-The publisher writes a validated JSON export, including sites, server addresses, rules, the client allowlist, logging options and custom headers. Keep secrets out of custom headers and URLs. Admin accounts and passwords, keys, TLS certificates, logs, audit records and backup files stay local. Each follower substitutes its own `listen` section before validating and saving. For example, a follower must enable HTTPS if a shared site requires HTTPS redirection.
+The publisher writes a validated JSON export, including sites, server addresses, rules, the client allowlist, country settings, logging options and custom headers. Keep secrets out of custom headers and URLs. Admin accounts and passwords, keys, TLS certificates, logs, audit records and backup files stay local. Each follower substitutes its own `listen` section before validating and saving. For example, a follower must enable HTTPS if a shared site requires HTTPS redirection.
+
+On the publisher, use *Access → Advanced settings* for the global trusted countries, *Sites → Edit → Trusted countries* for an individual website or *Sites → Apply access settings* for several. The publisher shares `countryGroups` and all global and per-site `requireTrustedCountry`, `trustedCountries` and `trustedCountryGroups` settings. Both active checks must pass. Each proxy uses the directly connected address it sees. Unknown locations, including private IPs, fail every active check. Verify each site's URL with *Access → Try it out* on every machine.
+
+### Country database compatibility
+
+The publisher also writes `hyproxy.country.json` with SHA-256 fingerprints of its active country database and the exact settings export. Database files stay local. Followers check both hashes on every poll, even when settings have not changed. A mismatch, damaged manifest or incomplete update keeps the last valid settings in place. The follower retries and reports the problem in *Settings*. An export without a manifest can be applied only with all country checks disabled in both the local and incoming settings. Settings flags that case as unverified. A proxy with damaged local country data suspends synchronization.
+
+Keep all proxies on the same build and use the [same verified database update](../README.md#verify-and-update-the-country-database) on each. Older executables reject unfamiliar JSON fields. Stage the update everywhere, pause configuration changes and restart the publisher first. Drain and restart followers before returning them to traffic. Check *Settings → Country database* and the follower's synchronization status on each machine. The check controls which new settings can be applied. A follower can serve cached settings with its local database from startup, including during a mismatch or an outage. Rolling back configuration alone leaves the local database unchanged.
+
+The publisher dashboard asks for confirmation before an edit makes the global and site lists disjoint. Review access changes when importing or restoring settings on the publisher. Manual file edits and follower updates run without interactive prompts. Each dashboard warns when the country lists have no overlap or no allowed IP maps to a trusted country. Correct shared settings on the publisher.
 
 Each machine verifies its own HTTPS backend connections. Configure certificate trust on every follower before upgrading. If the dashboard warns about a legacy `acceptAnyCertificate` setting, review the backend and save the site on the publisher to clear it across the group.
 

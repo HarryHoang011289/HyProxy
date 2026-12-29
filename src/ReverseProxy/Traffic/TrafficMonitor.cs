@@ -1,3 +1,6 @@
+using System.Collections.Frozen;
+using ReverseProxy.Access;
+
 namespace ReverseProxy.Traffic;
 
 /// <summary>Keeps the latest requests and some counters in memory for the admin page.</summary>
@@ -6,6 +9,10 @@ public sealed class TrafficMonitor(TimeProvider time)
     private const int Remembered = 1000;
     public const int Slices = 60;
     public const int SecondsPerSlice = 10;
+
+    // Index zero holds unknown addresses. Counters never grow with the number of distinct IPs or sites.
+    private static readonly FrozenDictionary<string, int> CountryIndexes = CountryDatabase.Codes
+        .Select((code, index) => (code, index)).ToFrozenDictionary(item => item.code, item => item.index + 1);
 
     private readonly Lock _lock = new();
     private readonly TrafficRecord[] _latest = new TrafficRecord[Remembered];
@@ -32,10 +39,25 @@ public sealed class TrafficMonitor(TimeProvider time)
             _latest[(_count - 1) % Remembered] = record;
 
             var now = time.GetUtcNow().ToUnixTimeSeconds();
-            _live.Add(record, now);
-            _hour.Add(record, now);
-            _day.Add(record, now);
+            var index = CountryIndex(record.Country);
+            _live.Add(record, now, index);
+            _hour.Add(record, now, index);
+            _day.Add(record, now, index);
             return record;
+        }
+    }
+
+    private static int CountryIndex(string? country) => country is null ? 0 : CountryIndexes.GetValueOrDefault(country);
+
+    internal void CountUnloggedRefusal(string? country)
+    {
+        var index = CountryIndex(country);
+        lock (_lock)
+        {
+            var now = time.GetUtcNow().ToUnixTimeSeconds();
+            _live.CountRefusal(now, index);
+            _hour.CountRefusal(now, index);
+            _day.CountRefusal(now, index);
         }
     }
 
@@ -75,7 +97,7 @@ public sealed class TrafficMonitor(TimeProvider time)
         lock (_lock)
         {
             var now = time.GetUtcNow().ToUnixTimeSeconds();
-            return new TrafficMetrics(_hour.Read(now), _day.Read(now));
+            return new TrafficMetrics(_live.Read(now), _hour.Read(now), _day.Read(now));
         }
     }
 
@@ -84,13 +106,31 @@ public sealed class TrafficMonitor(TimeProvider time)
     {
         private readonly Slice[] _slices = new Slice[size];
 
-        public void Add(TrafficRecord record, long now)
+        private ref Slice Current(long now)
         {
             var number = now / seconds;
             ref var slice = ref _slices[number % size];
             if (slice.Number != number)
             {
                 slice = new Slice { Number = number };
+            }
+
+            return ref slice;
+        }
+
+        public void CountRefusal(long now, int index) => Current(now).CountCountry(index, denied: true);
+
+        public void Add(TrafficRecord record, long now, int index)
+        {
+            ref var slice = ref Current(now);
+            // Access decisions differ from the chart's delivery outcomes. A backend 500 passed the proxy's checks.
+            if (record.Result is TrafficResult.Blocked or TrafficResult.Refused)
+            {
+                slice.CountCountry(index, denied: true);
+            }
+            else if (record.Result is TrafficResult.Forwarded or TrafficResult.Redirected)
+            {
+                slice.CountCountry(index, denied: false);
             }
 
             switch (record.Result)
@@ -119,6 +159,7 @@ public sealed class TrafficMonitor(TimeProvider time)
         public TrafficWindow Read(long now)
         {
             var history = new TrafficCount[size];
+            var totals = new CountryCounter[CountryIndexes.Count + 1];
             long bytes = 0, requests = 0;
             double duration = 0;
             for (var i = 0; i < size; i++)
@@ -134,9 +175,26 @@ public sealed class TrafficMonitor(TimeProvider time)
                 bytes += slice.Bytes;
                 requests += slice.Requests;
                 duration += slice.Duration;
+                if (slice.Countries is { } countries)
+                {
+                    for (var j = 0; j < countries.Length; j++)
+                    {
+                        totals[j].Allowed += countries[j].Allowed;
+                        totals[j].Denied += countries[j].Denied;
+                    }
+                }
             }
 
-            return new TrafficWindow(history, bytes, requests, requests == 0 ? 0 : duration / requests);
+            var counts = new List<TrafficCountryCount>();
+            for (var i = 0; i < totals.Length; i++)
+            {
+                if (totals[i].Allowed > 0 || totals[i].Denied > 0)
+                {
+                    counts.Add(new(i == 0 ? null : CountryDatabase.Codes[i - 1], totals[i].Allowed, totals[i].Denied));
+                }
+            }
+
+            return new TrafficWindow(history, bytes, requests, requests == 0 ? 0 : duration / requests, counts);
         }
     }
 
@@ -145,11 +203,32 @@ public sealed class TrafficMonitor(TimeProvider time)
         public long Number, Bytes, Requests;
         public double Duration;
         public int Ok, Blocked, Failed;
+        public CountryCounter[]? Countries;
+
+        public void CountCountry(int index, bool denied)
+        {
+            Countries ??= new CountryCounter[CountryIndexes.Count + 1];
+            if (denied)
+            {
+                Countries[index].Denied++;
+            }
+            else
+            {
+                Countries[index].Allowed++;
+            }
+        }
+    }
+
+    private struct CountryCounter
+    {
+        public long Allowed, Denied;
     }
 }
 
-internal sealed record TrafficMetrics(TrafficWindow Hour, TrafficWindow Day);
-internal sealed record TrafficWindow(TrafficCount[] Counts, long Bytes, long Requests, double MeanMilliseconds);
+internal sealed record TrafficCountryCount(string? Country, long Allowed, long Denied);
+internal sealed record TrafficMetrics(TrafficWindow Live, TrafficWindow Hour, TrafficWindow Day);
+internal sealed record TrafficWindow(TrafficCount[] Counts, long Bytes, long Requests, double MeanMilliseconds,
+    IReadOnlyList<TrafficCountryCount> Countries);
 
 /// <param name="Start">Start of the bucket, in Unix seconds.</param>
 public readonly record struct TrafficCount(long Start, int Ok, int Blocked, int Failed);

@@ -19,16 +19,23 @@ internal sealed class ConnectionAdmission(ConfigStore store, TrafficMonitor moni
             return next(connection);
         }
 
-        if (refused.Add(client) is > 0 and var attempts)
+        if (refused.Add(client, out var country) is > 0 and var attempts)
         {
             trafficLog.Add(monitor.Add(new TrafficRecord
             {
                 Time = time.GetLocalNow(),
                 Client = client.ToString(),
+                Country = country,
                 Scheme = port.Name.ToLowerInvariant(),
                 Result = TrafficResult.Refused,
+                DenialReason = TrafficDenial.AddressList,
                 Detail = attempts == 1 ? "Not in the list of allowed addresses" : $"Not in the list of allowed addresses ({attempts} attempts)",
             }), snapshot.Config.Log.Enabled);
+        }
+        else
+        {
+            // Repeated refusals share one log entry per minute, but every attempt counts in the country totals.
+            monitor.CountUnloggedRefusal(country);
         }
 
         connection.Abort();

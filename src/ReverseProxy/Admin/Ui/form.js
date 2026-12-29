@@ -105,6 +105,20 @@ export async function busy(button, action) {
   }
 }
 
+/** Freeze the same draft the operator submitted, including controls added by an outstanding lookup. */
+export async function saving(button, action) {
+  const form = button.form;
+  if (form.inert) return;
+  form.inert = true;
+  form.setAttribute('aria-busy', 'true');
+  try {
+    return await busy(button, action);
+  } finally {
+    form.inert = false;
+    form.removeAttribute('aria-busy');
+  }
+}
+
 /**
  * Opens an editor at the side of the page.
  * @param build Gets the form and returns its content.
@@ -115,14 +129,15 @@ export function openEditor(title, build, onsave, prefix) {
   const form = new Form();
   const saveButton = h('button', { class: 'primary' }, 'Save');
   let changed = false;
-  const mayClose = () => !changed || window.confirm('Close without saving your changes?');
+  const mayClose = () => !saveButton.disabled && (!changed || window.confirm('Close without saving your changes?'));
   const dialog = h('dialog', { class: 'editor', 'aria-label': title, onclose: () => dialog.remove() },
     h('form', {
       oninput: () => { changed = true; },
       onsubmit: event => {
         event.preventDefault();
+        if (saveButton.disabled) return;
         form.clear();
-        busy(saveButton, onsave).then(() => {
+        saving(saveButton, onsave).then(() => {
           dialog.close();
           toast('Saved. The change is already in effect.');
         }, error => {
@@ -153,7 +168,7 @@ export function ask(title, text, action) {
     },
       h('form', { method: 'dialog' },
         h('header', {}, h('h2', {}, title)),
-        h('div', { class: 'content' }, h('p', {}, text)),
+        h('div', { class: 'content' }, typeof text === 'string' ? h('p', {}, text) : text),
         h('footer', {},
           h('button', { class: 'danger', value: 'yes' }, action),
           h('button', { value: 'no', autofocus: true }, 'Cancel'))));
