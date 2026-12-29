@@ -24,7 +24,7 @@ internal sealed class StatusApi(ProxyServer server, TimeProvider time)
             History = server.Monitor.History(),
             Requests = server.Monitor.After(after, MaxRequests),
             Refused = server.Refused.Latest(snapshot.Active.AllowedClients.Contains, 8),
-            Ports = server.Ports.Select(port => new { port.Name, Open = port.Open?.Port, port.Problem, port.Warning }),
+            Ports = server.Ports.Select(port => new { port.Name, Wanted = port.Wanted?.Port, Open = port.Open?.Port, port.Problem, port.Warning }),
             Sites = snapshot.Config.Sites.Select(site => DescribeSite(site, now)),
             Notices = Notices.Find(server, now, snapshot),
             LogFolder = server.Paths.TrafficLogs,

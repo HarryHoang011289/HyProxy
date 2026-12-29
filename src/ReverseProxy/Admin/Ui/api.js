@@ -4,6 +4,7 @@ const storage = 'reverse-proxy-key';
 const accountStorage = 'reverse-proxy-account';
 let key = sessionStorage.getItem(storage);
 let whenSignedOut = () => {};
+let session = new AbortController();
 
 export class ApiError extends Error {
   constructor(status, answer) {
@@ -21,8 +22,11 @@ export function onSignedOut(action) {
 }
 
 export const currentName = () => sessionStorage.getItem(accountStorage) ?? 'admin';
+export const sessionSignal = () => session.signal;
 
 export function useKey(newKey, name = currentName()) {
+  session.abort();
+  session = new AbortController();
   key = newKey;
   if (key === null) {
     sessionStorage.removeItem(storage);
@@ -35,9 +39,9 @@ export function useKey(newKey, name = currentName()) {
 
 export async function call(method, path, body) {
   const headers = {};
-  const usedKey = key;
-  if (usedKey !== null) {
-    headers.Authorization = `Bearer ${usedKey}`;
+  const { signal } = session;
+  if (key !== null) {
+    headers.Authorization = `Bearer ${key}`;
   }
 
   if (body !== undefined) {
@@ -47,23 +51,30 @@ export async function call(method, path, body) {
   let response;
   let answer = null;
   try {
-    response = await fetch(path, { method, headers, body: JSON.stringify(body) });
+    response = await fetch(path, { method, headers, body: JSON.stringify(body), signal });
     const text = await response.text();
     answer = text === '' ? null : JSON.parse(text);
   } catch {
-    if (response === undefined) {
+    if (response === undefined && !signal.aborted) {
       throw new ApiError(0, { message: 'The proxy does not answer. Is the ReverseProxy service running?' });
     }
   }
 
-  // A late answer to a request with an old key says nothing about the new one.
-  if (response.status === 401 && usedKey !== null && usedKey === key) {
+  // Abort also invalidates answers that were already on their way.
+  if (signal.aborted) throw new ApiError(401, { message: 'This session has ended.' });
+  if (response.status === 401 && key !== null) {
     useKey(null);
     whenSignedOut();
   }
 
   if (!response.ok) {
     throw new ApiError(response.status, answer);
+  }
+
+  // Sign-out may return an empty 200. The remaining successful responses
+  // either explicitly have no content or must contain a complete JSON value.
+  if (answer === null && response.status !== 204 && path !== '/api/sign-out') {
+    throw new ApiError(response.status, { message: 'The proxy returned an incomplete or invalid response.' });
   }
 
   return answer;

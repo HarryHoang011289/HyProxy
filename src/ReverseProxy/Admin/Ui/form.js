@@ -125,7 +125,9 @@ export function openEditor(title, build, onsave, prefix) {
         busy(saveButton, onsave).then(() => {
           dialog.close();
           toast('Saved. The change is already in effect.');
-        }, error => form.showError(error, prefix()));
+        }, error => {
+          if (dialog.isConnected) form.showError(error, prefix());
+        });
       },
     },
       h('header', {}, h('h2', {}, title)),

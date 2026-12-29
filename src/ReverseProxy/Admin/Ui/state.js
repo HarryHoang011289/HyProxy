@@ -1,5 +1,5 @@
 // What this page knows about the proxy, kept up to date while the page is open.
-import { ApiError, call } from './api.js';
+import { ApiError, call, sessionSignal, useKey } from './api.js';
 
 const requestsToKeep = 500;
 
@@ -19,28 +19,54 @@ export function onSaved(action) {
   whenSaved = action;
 }
 
-/** Asks the proxy what is new. */
+async function readLive(path) {
+  const live = await call('GET', path);
+  if (!live?.version || !Array.isArray(live.requests)) {
+    throw new ApiError(200, { message: 'The proxy returned incomplete status information.' });
+  }
+  return live;
+}
+
+async function configRequest(method, path, body) {
+  const result = await call(method, path, body);
+  if (!result?.version || !result.config) {
+    throw new ApiError(200, { message: 'The proxy returned incomplete settings.' });
+  }
+  return result;
+}
+
+/** Publish one complete update, or discard it if a save or sign-out overtakes it. */
 export async function refresh() {
-  const known = state.requests[0]?.id ?? 0;
-  let live = await call('GET', `/api/live?after=${known}`);
-  if (state.live !== null && live.started !== state.live.started) {
-    // The service was restarted and counts from 1 again.
-    state.requests = [];
-    live = await call('GET', '/api/live');
-  }
+  const session = sessionSignal();
+  const { version, live: previous, requests } = state;
+  const stale = () => session.aborted || state.version !== version || state.live !== previous;
+  try {
+    let live = await readLive(`/api/live?after=${requests[0]?.id ?? 0}`);
+    if (stale()) return false;
+    const restarted = previous !== null && live.started !== previous.started;
+    if (restarted) {
+      live = await readLive('/api/live');
+      if (stale()) return false;
+    }
 
-  if (live.version !== state.version) {
-    const expected = state.version;
-    const fresh = await call('GET', '/api/config');
-    // A completed save wins over an older poll still in flight.
-    if (state.version === expected) Object.assign(state, fresh);
+    let fresh;
+    if (live.version !== version) {
+      fresh = await configRequest('GET', '/api/config');
+      if (stale() || fresh.version !== live.version) return false;
+    }
+    Object.assign(state, fresh, {
+      live,
+      requests: [...live.requests.reverse(), ...(restarted ? [] : requests)].slice(0, requestsToKeep),
+    });
+    return true;
+  } catch (error) {
+    if (stale()) return false;
+    throw error;
   }
-
-  state.live = live;
-  state.requests = [...live.requests.reverse(), ...state.requests].slice(0, requestsToKeep);
 }
 
 export function forget() {
+  useKey(null);
   Object.assign(state, { config: null, version: '', live: null, requests: [] });
 }
 
@@ -51,7 +77,7 @@ export function forget() {
  */
 export function remember(part) {
   const before = JSON.stringify(part(state.config));
-  return () => JSON.stringify(part(state.config)) === before;
+  return () => state.config !== null && JSON.stringify(part(state.config)) === before;
 }
 
 /**
@@ -60,31 +86,48 @@ export function remember(part) {
  * @param isSame From remember(). If somebody else has changed the same part in the meantime, nothing is saved.
  */
 export async function save(change, isSame = () => true) {
+  const session = sessionSignal();
   if (state.live.sync.role === 'follower') throw new Error('Edit these settings on the publisher.');
   for (let firstTry = true; ; firstTry = false) {
-    if (!isSame()) {
+    if (session.aborted || !isSame()) {
       throw new ApiError(409, { message: 'This was changed somewhere else in the meantime. Open it again to see how it is now.' });
     }
 
+    const basedOn = state.version;
     const config = structuredClone(state.config);
     change(config);
+    let saved;
     try {
-      Object.assign(state, await call('PUT', '/api/config', { config, basedOn: state.version }));
-      whenSaved();
-      return;
+      saved = await configRequest('PUT', '/api/config', { config, basedOn });
     } catch (error) {
-      if (error.status !== 409 || !firstTry) {
+      if (error.status !== 409 || !firstTry || session.aborted) {
         throw error;
       }
 
-      // Something else was changed a moment ago. Get that, then try once more.
-      Object.assign(state, await call('GET', '/api/config'));
+      // A poll or another save may already have fetched newer settings.
+      if (state.version === basedOn) {
+        const fresh = await configRequest('GET', '/api/config');
+        if (!session.aborted && state.version === basedOn) Object.assign(state, fresh);
+      }
+      continue;
     }
+    return applySaved(session, basedOn, saved);
   }
 }
 
 // A full replacement must never be retried against a version the operator hasn't reviewed.
 export async function replaceConfig(operation, body, basedOn) {
-  Object.assign(state, await call('POST', '/api/config/' + operation, { ...body, basedOn }));
+  const session = sessionSignal();
+  const result = await configRequest('POST', '/api/config/' + operation, { ...body, basedOn });
+  applySaved(session, basedOn, result);
+}
+
+// A delayed success must never overwrite newer settings or trigger a retry.
+function applySaved(session, basedOn, saved) {
+  if (session.aborted) throw new ApiError(401, { message: 'This session has ended.' });
+  if (state.version !== basedOn && state.version !== saved.version) {
+    throw new ApiError(409, { message: 'Saved, but the settings changed again. Reopen this page to review them.' });
+  }
+  Object.assign(state, saved);
   whenSaved();
 }

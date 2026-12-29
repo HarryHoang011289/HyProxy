@@ -20,6 +20,42 @@ def ports():
         return first.getsockname()[1], second.getsockname()[1]
 
 
+def check_busy_port(page, public):
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        other = occupied.getsockname()[1]
+        ports = page.locator("section").filter(has=page.get_by_role("heading", name="Ports", exact=True))
+        http = ports.get_by_label("HTTP port", exact=True)
+        save = ports.get_by_role("button", name="Save")
+        http.fill(str(other))
+        save.click()
+        expect(ports).to_contain_text(f"Configured {other} · Active {public}")
+        http.fill(str(public))
+        save.click()
+        expect(ports).to_contain_text(f"Configured {public} · Active {public}")
+
+
+def check_shared_rule(page, settings):
+    page.get_by_role("link", name="Sites", exact=True).click()
+    page.get_by_role("button", name="Edit Intranet").click()
+    page.get_by_label("Address of the server").fill("http://127.0.0.1:2")
+    save = page.get_by_role("button", name="Save", exact=True)
+    save.click()
+    warning = page.get_by_role("dialog", name="Update access rules?")
+    expect(warning).to_contain_text('The block rule "Shared" no longer covers Intranet on http://127.0.0.1:1')
+    warning.get_by_role("button", name="Cancel").click()
+    expect(warning).to_have_count(0)
+    assert json.loads(settings.read_text(encoding="utf-8"))["sites"][0]["servers"][0]["address"].endswith(":1")
+    save.click()
+    warning.get_by_role("button", name="Save changes").click()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    page.reload()
+    expect(page.get_by_text("http://127.0.0.1:2", exact=True)).to_be_visible()
+    saved = json.loads(settings.read_text(encoding="utf-8"))
+    assert saved["rules"][1]["servers"] == ["http://127.0.0.1:1"]
+
+
 def exercise(folder):
     exe = Path(__file__).resolve().parents[2] / "src/ReverseProxy/bin/Release/net10.0/ReverseProxy.dll"
     command = ["dotnet", str(exe), "--data", str(folder)]
@@ -29,9 +65,10 @@ def exercise(folder):
     public, admin = ports()
     config = {
         "listen": {"address": "127.0.0.1", "httpPort": public, "httpsPort": None, "adminPort": admin},
-        "sites": [{"name": "Intranet", "hosts": ["intranet.example"], "servers": [{"address": "http://127.0.0.1:1"}],
-                   "healthCheck": {"enabled": False}}],
-        "rules": [{"name": "Office only", "action": "block", "sites": ["intranet"]}],
+        "sites": [{"name": name, "hosts": [name.lower() + ".example"], "servers": [{"address": "http://127.0.0.1:1"}],
+                   "healthCheck": {"enabled": False}} for name in ("Intranet", "Other")],
+        "rules": [{"name": "Office only", "action": "block", "sites": ["intranet"]},
+                  {"name": "Shared", "action": "block", "sites": ["Intranet", "Other"], "servers": ["http://127.0.0.1:1"]}],
     }
     settings = folder / "config.json"
     settings.write_text(json.dumps(config), encoding="utf-8")
@@ -66,6 +103,19 @@ def exercise(folder):
             page.get_by_text("More settings", exact=True).click()
             page.get_by_label("Requests per minute per client IP").fill("60")
             page.get_by_label("Set response headers").fill("X-Office: test")
+            page.get_by_label("Set request headers").fill("X-Region: East\nx-region: West")
+            test = page.get_by_role("button", name="Test", exact=True)
+            test.click()
+            expect(page.get_by_role("dialog")).to_contain_text("is repeated")
+            page.get_by_label("Set request headers").fill("X-Region: East")
+            page.get_by_label("Page to check").fill("/status")
+            page.get_by_label("Only a success").check()
+            with page.expect_request("**/api/test-server") as probe:
+                test.click()
+            assert probe.value.post_data_json == {
+                "address": "http://127.0.0.1:1", "hosts": ["intranet.example"], "sendOriginalHost": True,
+                "path": "/status", "requireSuccess": True, "requestHeaders": {"X-Region": "East"}, "acceptAnyCertificate": False,
+            }
             page.get_by_role("button", name="Save", exact=True).click()
             expect(page.get_by_role("dialog")).to_have_count(0)
             page.reload()
@@ -98,6 +148,12 @@ def exercise(folder):
             with page.expect_event("load"):
                 page.get_by_role("button", name="Replace settings").click()
             assert json.loads(settings.read_text(encoding="utf-8")) == saved
+            check_busy_port(page, public)
+            check_shared_rule(page, settings)
+            page.get_by_role("button", name="Sign out").click()
+            page.get_by_label("Password", exact=True).fill(password)
+            page.get_by_role("button", name="Sign in").click()
+            expect(page.get_by_role("button", name="Edit Intranet")).to_be_visible()
             assert not errors, errors
             browser.close()
     finally:

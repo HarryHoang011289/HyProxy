@@ -272,6 +272,7 @@ public class AdminPageTests
         Assert.Equal(["up", "down"], live["sites"]![0]!["servers"]!.AsArray().Select(server => (string?)server!["state"]));
         Assert.Contains("1 of 2 servers is down", (string?)live["notices"]![0]!["text"]);
         Assert.Equal(proxy.HttpPort, (int)live["ports"]![0]!["open"]!);
+        Assert.Equal(proxy.HttpPort, (int)live["ports"]![0]!["wanted"]!);
         Assert.Equal(3, live["history"]!.AsArray().Sum(slice => (int)slice!["ok"]!));
         Assert.Single((await GetAsync(browser, "/api/live?after=3"))["requests"]!.AsArray());
         Assert.Contains((await GetAsync(browser, "/api/events")).AsArray(), item => ((string?)item!["message"])!.Contains("is down"));
