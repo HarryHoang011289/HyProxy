@@ -109,6 +109,67 @@ public class PortTests
     }
 
     [Fact]
+    public async Task A_redirect_uses_only_an_open_https_listener()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var config = TestProxy.Config(TestProxy.Site("intranet", backend.Address) with { RedirectToHttps = true });
+        var original = config.Listen.HttpsPort!.Value;
+        using var first = Occupy(original);
+        await using var proxy = await TestProxy.StartAsync(config);
+        using var visitor = proxy.Client();
+        var url = proxy.Url(Host, "/dashboard?day=1");
+        using var unavailable = await visitor.GetAsync(url, Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+        Assert.Null(unavailable.Headers.Location);
+        first.Stop();
+        await Eventually.TrueAsync(() => proxy.Server.Https.Open?.Port == original);
+
+        var next = TestPorts.Next();
+        using var second = Occupy(next);
+        proxy.Change(current => current with { Listen = current.Listen with { HttpsPort = next } });
+        await Eventually.TrueAsync(() => proxy.Server.Https.Problem is not null);
+        using var retained = await visitor.GetAsync(url, Token);
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, retained.StatusCode);
+        Assert.Equal($"https://{Host}:{original}/dashboard?day=1", retained.Headers.Location?.AbsoluteUri);
+        second.Stop();
+        await Eventually.TrueAsync(() => proxy.Server.Https.Open?.Port == next);
+        using var moved = await visitor.GetAsync(url, Token);
+        Assert.Equal(next, moved.Headers.Location?.Port);
+        Assert.Empty(backend.Requests);
+    }
+
+    [Fact]
+    public async Task A_partial_address_move_does_not_redirect_to_another_machine_interface()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var config = TestProxy.Config(TestProxy.Site("intranet", backend.Address) with { RedirectToHttps = true });
+        await using var proxy = await TestProxy.StartAsync(config with { Listen = config.Listen with { Address = "127.0.0.2" } });
+        var next = TestPorts.Next();
+        using var busy = Occupy(next, IPAddress.Loopback);
+        proxy.Change(current => current with { Listen = current.Listen with { Address = "127.0.0.1", HttpsPort = next } });
+        await Eventually.TrueAsync(() => Equals(proxy.Server.Http.Open?.Address, IPAddress.Loopback) &&
+            proxy.Server.Https.Problem is not null);
+        Assert.Equal(IPAddress.Parse("127.0.0.2"), proxy.Server.Https.Open?.Address);
+        using var visitor = proxy.Client();
+        using var response = await visitor.GetAsync(proxy.Url(Host), Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Null(response.Headers.Location);
+    }
+
+    [Fact]
+    public async Task Http_and_https_can_trade_ports_without_waiting_for_each_other()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config(TestProxy.Site("intranet", backend.Address)));
+        var http = proxy.HttpPort;
+        var https = proxy.HttpsPort;
+        proxy.Change(config => config with { Listen = config.Listen with { HttpPort = https, HttpsPort = http } });
+        await Eventually.TrueAsync(() => proxy.Server.Http.Open?.Port == https && proxy.Server.Https.Open?.Port == http);
+        Assert.Equal("backend", await AskAsync(proxy, https));
+        Assert.Empty(Errors(proxy));
+    }
+
+    [Fact]
     public async Task The_address_can_be_changed_while_the_port_stays_the_same()
     {
         await using var backend = await TestBackend.StartAsync();

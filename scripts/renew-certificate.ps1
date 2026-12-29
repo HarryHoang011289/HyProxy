@@ -15,16 +15,22 @@ $ErrorActionPreference = 'Stop'
 $now = Get-Date
 $store = 'Cert:\LocalMachine\My'
 
-function Test-ProxyCertificate($Certificate) {
-    $eku = $Certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' }
-    $Certificate.HasPrivateKey -and
-        ($Certificate.DnsNameList.Punycode -contains $DnsName) -and
-        ($eku.EnhancedKeyUsages.Value -contains '1.3.6.1.5.5.7.3.1') -and
-        $Certificate.NotBefore -le $now -and $Certificate.NotAfter -gt $now
+# Use the service's own trust ordering, private-key checks and exact-name matching.
+function Get-ProxyCertificate {
+    $proxy = Get-Item -LiteralPath (Join-Path $PSScriptRoot 'ReverseProxy.exe') -ErrorAction SilentlyContinue
+    if (!$proxy) { throw 'Run this script beside the matching ReverseProxy.exe.' }
+    $output = & $proxy.FullName certificate --host $DnsName
+    if ($LASTEXITCODE -ne 0) { throw 'Certificate lookup failed. Check store access and use the matching ReverseProxy.exe.' }
+    $selection = $output -join "`n" | ConvertFrom-Json
+    if (!$selection.PSObject.Properties['thumbprint']) { throw 'Unexpected response from ReverseProxy.exe.' }
+    if ($null -eq $selection.thumbprint) { return }
+
+    $current = Get-ChildItem -LiteralPath $store | Where-Object { $_.Thumbprint -eq $selection.thumbprint }
+    if (!$current) { throw 'The selected certificate disappeared. Check the machine store and retry.' }
+    return $current
 }
 
-$current = Get-ChildItem -LiteralPath $store | Where-Object { Test-ProxyCertificate $_ } |
-    Sort-Object -Property NotAfter -Descending | Select-Object -First 1
+$current = Get-ProxyCertificate
 
 if ($current) {
     # Avoid re-enrolling every day for short-lived certificates.
@@ -51,8 +57,8 @@ if ($result.Status -eq 'Pending') {
     return
 }
 if ($result.Status -ne 'Issued') { throw "Enrollment failed for $DnsName ($($result.Status))." }
-$issued = Get-ChildItem -LiteralPath $store | Where-Object { $_.Thumbprint -eq $result.Certificate.Thumbprint }
-if (!$issued -or !(Test-ProxyCertificate $issued)) {
-    throw "Check the issued certificate for $DnsName in certlm.msc. It needs a valid server key and DNS name."
+$issued = Get-ProxyCertificate
+if (!$issued -or $issued.Thumbprint -ne $result.Certificate.Thumbprint) {
+    throw "The proxy did not select the issued certificate for $DnsName. Check trust, key access and the DNS name in certlm.msc."
 }
 Write-Output "Installed a certificate for $DnsName valid until $($issued.NotAfter)."

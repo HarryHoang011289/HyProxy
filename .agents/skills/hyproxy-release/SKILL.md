@@ -23,6 +23,8 @@ Pass `-ExpectedVersion X.Y.Z` to check a requested version. Use `-OutputDirector
 
 The script checks the self-contained executable, installer, uninstaller, renewal script, README and synchronization guide. When changing the distribution, keep its manifest, installer and uninstaller in agreement. Report both output paths and the SHA-256 digest. Packaging leaves installed services untouched.
 
+The package check exercises the installer's version, init, check and show commands on isolated data. Keep the renewal script together with the executable providing the certificate lookup command. Verify the installer failure and rollback tests before publishing.
+
 ## Deliver only the requested changes
 
 - For a PR, compare against the remote base and include only the requested files. Check for an existing PR on the branch before creating one. Summarize changes, test outcomes and untested integrations.

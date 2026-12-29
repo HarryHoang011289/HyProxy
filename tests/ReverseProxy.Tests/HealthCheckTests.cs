@@ -32,6 +32,60 @@ public class HealthCheckTests
     }
 
     [Fact]
+    public async Task Strictness_changes_recheck_immediately_and_fail_over_to_the_healthy_server()
+    {
+        await using var one = await TestBackend.StartAsync("one");
+        await using var two = await TestBackend.StartAsync("two");
+        one.HealthStatus = 404;
+        var site = TestProxy.Site("intranet", one.Address, two.Address) with
+        {
+            LoadBalancing = LoadBalancing.FirstAvailable,
+            HealthCheck = new() { IntervalSeconds = 3600, RequireSuccess = true },
+        };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config(site));
+        using var client = proxy.Client();
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, one.Address) == "down" && Servers.StateOf(proxy, two.Address) == "up");
+        Assert.All(await Servers.AskAsync(client, proxy.Url(Host), 4), answer => Assert.Equal("two", answer));
+        Assert.Empty(one.Requests);
+
+        proxy.Change(config => config with { Sites = [site with { HealthCheck = site.HealthCheck with { RequireSuccess = false } }] });
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, one.Address) == "up");
+        Assert.Equal("one", Assert.Single(await Servers.AskAsync(client, proxy.Url(Host), 1)));
+        proxy.Change(config => config with { Sites = [site] });
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, one.Address) == "down");
+        Assert.Equal("two", Assert.Single(await Servers.AskAsync(client, proxy.Url(Host), 1)));
+    }
+
+    [Fact]
+    public async Task Probe_headers_and_host_follow_the_site_on_reload()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var site = TestProxy.Site("intranet", backend.Address + "/base") with
+        {
+            Hosts = ["*.example.com", Host],
+            HealthCheck = new() { IntervalSeconds = 3600, Path = "/ready?full=1" },
+            RequestHeaders = new Dictionary<string, string> { ["X-Region"] = "East" },
+        };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config(site));
+        await Eventually.TrueAsync(() => !backend.Probes.IsEmpty);
+        var first = Assert.Single(backend.Probes);
+        Assert.Equal((Host, "/base/ready?full=1", "East"), (first.Host, first.Target, first.Headers["X-Region"]));
+        using var client = proxy.Client();
+        await client.GetStringAsync(proxy.Url(Host), TestContext.Current.CancellationToken);
+        Assert.Equal("East", Assert.Single(backend.Requests).Headers["X-Region"]);
+
+        backend.HealthStatus = 500;
+        site = site with { RequestHeaders = new Dictionary<string, string> { ["X-Region"] = "West" } };
+        proxy.Change(config => config with { Sites = [site] });
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, backend.Address + "/base") == "down");
+        Assert.Equal("West", backend.Probes.Last().Headers["X-Region"]);
+        backend.HealthStatus = 200;
+        proxy.Change(config => config with { Sites = [site with { SendOriginalHost = false }] });
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, backend.Address + "/base") == "up");
+        Assert.Equal($"127.0.0.1:{backend.Port}", backend.Probes.Last().Host);
+    }
+
+    [Fact]
     public async Task New_and_changed_sites_are_checked_at_once()
     {
         await using var one = await TestBackend.StartAsync("one");

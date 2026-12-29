@@ -6,6 +6,9 @@ namespace ReverseProxy.Config;
 /// <summary>File operations shared by the store, the installer and the password file.</summary>
 internal sealed class ConfigFile(AppPaths paths, ILogger log)
 {
+    public static bool HasRecoveryData(AppPaths paths) =>
+        File.Exists(paths.LastGoodConfig) || Directory.Exists(paths.Backups);
+
     public ConfigSnapshot? LastGood()
     {
         try
@@ -53,7 +56,7 @@ internal sealed class ConfigFile(AppPaths paths, ILogger log)
         return current is null ? expected is null : expected is not null && current.AsSpan().SequenceEqual(expected);
     });
 
-    internal static bool WriteSafely(string file, byte[] content, Func<bool>? stillCurrent = null)
+    internal static bool WriteSafely(string file, byte[] content, Func<bool>? stillCurrent = null, bool overwrite = true)
     {
         var temporary = file + ".new";
         using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write))
@@ -70,7 +73,7 @@ internal sealed class ConfigFile(AppPaths paths, ILogger log)
                 return false;
             }
 
-            File.Move(temporary, file, overwrite: true);
+            File.Move(temporary, file, overwrite);
             return true;
         });
     }

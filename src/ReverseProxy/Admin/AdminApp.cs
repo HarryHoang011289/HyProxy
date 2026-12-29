@@ -23,6 +23,7 @@ internal sealed class AdminApp : IAsyncDisposable
         {
             var source = ConfigJson.Options;
             var target = options.SerializerOptions;
+            target.AllowDuplicateProperties = source.AllowDuplicateProperties;
             target.UnmappedMemberHandling = source.UnmappedMemberHandling;
             target.RespectNullableAnnotations = source.RespectNullableAnnotations;
             target.RespectRequiredConstructorParameters = true;

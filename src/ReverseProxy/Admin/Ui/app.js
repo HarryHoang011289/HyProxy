@@ -1,7 +1,7 @@
 // The frame around all pages: signing in, the menu, notices, and asking the proxy for news every two seconds.
 import { h, fill, icon, drawWhenChanged } from './dom.js';
 import { busy, Form } from './form.js';
-import { ApiError, call, isSignedIn, onSignedOut, useKey } from './api.js';
+import { ApiError, call, isSignedIn, onSignedOut, sessionSignal, useKey } from './api.js';
 import { forget, onSaved, refresh, state } from './state.js';
 import * as access from './access.js';
 import * as accounts from './accounts.js';
@@ -56,7 +56,7 @@ const adminPort = () => state.live.ports.find(port => port.name === 'Admin page'
 
 /** The browser keeps the sign-in for each port separately, so it can't simply go there. */
 function showNewPort(port) {
-  useKey(null);
+  forget();
   const address = `${location.protocol}//${location.hostname}:${port}/`;
   document.body.replaceChildren(h('div', { class: 'sign-in' }, h('section', {},
     h('h1', {}, 'This page has moved'),
@@ -90,7 +90,7 @@ async function poll() {
 async function ask() {
   const first = state.live === null;
   try {
-    await refresh();
+    if (!await refresh()) return;
   } catch (error) {
     if (!(error instanceof ApiError)) {
       throw error;
@@ -130,16 +130,18 @@ function frame() {
 }
 
 async function signOut() {
+  const session = sessionSignal();
   await call('POST', '/api/sign-out').catch(() => {});
-  useKey(null);
-  showSignIn();
+  if (!session.aborted) showSignIn();
 }
 
 async function showSignIn(message) {
   forget();
+  const session = sessionSignal();
   document.title = 'Sign in - Reverse proxy';
-  document.querySelectorAll('dialog').forEach(dialog => dialog.remove());
+  document.body.replaceChildren();
   const hello = await call('GET', '/api/hello').catch(error => error);
+  if (session.aborted) return;
   const box = h('section');
   document.body.replaceChildren(h('div', { class: 'sign-in' }, box));
   const brand = h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), h('h1', {}, 'Reverse proxy'));

@@ -54,6 +54,34 @@ public class RoutingTests
     }
 
     [Fact]
+    public async Task International_names_select_the_same_site_and_rules_in_preview_and_live_traffic()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var config = TestProxy.Config(Site("office", "büro.test", "/", backend),
+            Site("teams", "*.büro.test", "/", backend), Site("fallback", "*", "/", backend));
+        await using var proxy = await TestProxy.StartAsync(config with
+        {
+            Rules = [new RuleConfig { Name = "Private", Sites = ["office", "teams"], Paths = ["/private"] }],
+        });
+        using var client = proxy.Client();
+        foreach (var (host, expected) in new[] { ("büro.test", "office"), ("xn--bro-hoa.test", "office"),
+                     ("a.büro.test", "teams"), ("a.xn--bro-hoa.test", "teams") })
+        {
+            foreach (var path in new[] { "/public", "/private" })
+            {
+                var url = new Uri(proxy.Url(host, path));
+                var preview = proxy.Server.Store.Current.Active.PreviewAccess(IPAddress.Loopback, url);
+                Assert.Equal(path == "/public", preview.Allowed);
+                Assert.Contains(preview.Allowed ? expected : "Private", preview.Message);
+                using var response = await client.GetAsync(url, TestContext.Current.CancellationToken);
+                Assert.Equal(preview.Allowed ? HttpStatusCode.OK : HttpStatusCode.Forbidden, response.StatusCode);
+            }
+        }
+
+        Assert.Equal(4, backend.Requests.Count);
+    }
+
+    [Fact]
     public async Task An_unknown_name_gets_an_explanation_and_is_logged()
     {
         await using var backend = await TestBackend.StartAsync();

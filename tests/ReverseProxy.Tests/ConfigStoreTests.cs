@@ -33,6 +33,48 @@ public sealed class ConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void A_missing_file_on_restart_uses_the_safety_copy_until_an_explicit_repair()
+    {
+        Edit("""{"listen":{"httpPort":8040}}""");
+        using (var store = Open())
+        {
+            store.Save(store.Current.Config with { Sites = [Site] }, store.Current.Version);
+        }
+
+        var safetyCopy = File.ReadAllBytes(_folder.Paths.LastGoodConfig);
+        File.Delete(_folder.Paths.Config);
+        using var restarted = Open();
+        restarted.LookForChanges();
+        Assert.NotNull(restarted.FileError);
+        Assert.False(File.Exists(_folder.Paths.Config));
+        Assert.Equal(8040, restarted.Current.Config.Listen.HttpPort);
+        Assert.Equal("Intranet", Assert.Single(restarted.Current.Config.Sites).Name);
+        Assert.Equal(safetyCopy, File.ReadAllBytes(_folder.Paths.LastGoodConfig));
+
+        var repair = restarted.Save(restarted.Current.Config, restarted.Current.Version);
+        Assert.Empty(repair.Problems);
+        Assert.False(repair.Outdated);
+        Assert.Null(restarted.FileError);
+        Assert.Equal(safetyCopy, File.ReadAllBytes(_folder.Paths.Config));
+    }
+
+    [Fact]
+    public void A_backup_directory_alone_distinguishes_an_existing_installation_from_a_first_start()
+    {
+        Directory.CreateDirectory(_folder.Paths.Backups);
+        const string id = "config-20251201-153030-125.json";
+        File.WriteAllBytes(Path.Combine(_folder.Paths.Backups, id), ConfigJson.Write(new ProxyConfig { Sites = [Site] }));
+        using var store = Open();
+        Assert.NotNull(store.FileError);
+        Assert.False(File.Exists(_folder.Paths.Config));
+        Assert.False(File.Exists(_folder.Paths.LastGoodConfig));
+
+        Assert.Empty(store.Restore(id, store.Current.Version).Problems);
+        Assert.Null(store.FileError);
+        Assert.Equal("Intranet", Assert.Single(store.Current.Config.Sites).Name);
+    }
+
+    [Fact]
     public void Saving_applies_keeps_a_backup_and_survives_a_restart()
     {
         using var store = Open();
@@ -291,6 +333,23 @@ public sealed class ConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void Duplicate_properties_cannot_replace_settings_by_import_local_edit_or_restore()
+    {
+        using var store = Open();
+        var before = store.Current;
+        const string duplicate = """{"allowedClients":["127.0.0.1"],"allowedClients":["0.0.0.0/0"]}""";
+        Assert.NotEmpty(store.Import(duplicate, before.Version).Problems);
+        Edit(duplicate);
+        store.LookForChanges();
+        Assert.NotNull(store.FileError);
+        Assert.Same(before, store.Current);
+        Assert.Equal(before.Version, store.Save(before.Config, before.Version).Current.Version);
+        var backup = Assert.Single(store.History());
+        Assert.NotEmpty(store.Restore(backup.Id, before.Version).Problems);
+        Assert.Equal(before.Version, store.Current.Version);
+    }
+
+    [Fact]
     public void Legacy_backup_names_still_work_and_damaged_backups_are_rejected()
     {
         using var store = Open();
@@ -350,6 +409,119 @@ public sealed class ConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void A_publisher_with_no_local_settings_cannot_overwrite_an_existing_share()
+    {
+        using var shared = new TestFolder();
+        var file = Path.Combine(shared.Path, "hyproxy.settings.json");
+        var original = ConfigJson.Write(new ProxyConfig { Sites = [Site] });
+        File.WriteAllBytes(file, original);
+        var log = NullLogger<ConfigStore>.Instance;
+        using var primary = new ConfigSync("publisher", shared.Path, log);
+        using var store = new ConfigStore(_folder.Paths, log, primary);
+        primary.Check(store, CancellationToken.None);
+        Assert.NotNull(store.FileError);
+        Assert.NotNull(store.SyncStatus.Problem);
+        Assert.Equal(original, File.ReadAllBytes(file));
+        Assert.False(File.Exists(_folder.Paths.Config));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_follower_without_working_local_settings_cannot_guess_its_listener_ports(bool damagedCopy)
+    {
+        using var shared = new TestFolder();
+        var log = NullLogger<ConfigStore>.Instance;
+        using var replica = new ConfigSync("follower", shared.Path, log);
+        File.WriteAllBytes(Path.Combine(shared.Path, "hyproxy.settings.json"), ConfigJson.Write(new ProxyConfig { Sites = [Site] }));
+        if (damagedCopy)
+        {
+            File.WriteAllText(_folder.Paths.LastGoodConfig, "{broken");
+        }
+
+        using var store = new ConfigStore(_folder.Paths, log, replica);
+        replica.Check(store, CancellationToken.None);
+        Assert.NotNull(store.FileError);
+        Assert.Contains("restart", store.SyncStatus.Problem);
+        Assert.Empty(store.Current.Config.Sites);
+        Assert.False(File.Exists(_folder.Paths.Config));
+        if (damagedCopy)
+        {
+            Assert.Equal("{broken", File.ReadAllText(_folder.Paths.LastGoodConfig));
+        }
+        else
+        {
+            Assert.False(File.Exists(_folder.Paths.LastGoodConfig));
+        }
+
+        File.WriteAllText(_folder.Paths.Config, """{"listen":{"httpPort":8060}}""");
+        using var restarted = new ConfigStore(_folder.Paths, log, replica);
+        replica.Check(restarted, CancellationToken.None);
+        Assert.Null(restarted.SyncStatus.Problem);
+        Assert.Equal(8060, restarted.Current.Config.Listen.HttpPort);
+        Assert.Single(restarted.Current.Config.Sites);
+    }
+
+    [Fact]
+    public void After_missing_files_and_a_share_outage_sync_recovers_without_losing_sites_or_local_ports()
+    {
+        using var shared = new TestFolder();
+        using var local = new TestFolder();
+        var log = NullLogger<ConfigStore>.Instance;
+        var file = Path.Combine(shared.Path, "hyproxy.settings.json");
+        using var primary = new ConfigSync("publisher", shared.Path, log);
+        using var replica = new ConfigSync("follower", shared.Path, log);
+        File.WriteAllBytes(_folder.Paths.Config, ConfigJson.Write(new ProxyConfig { Listen = new() { HttpPort = 8050 }, Sites = [Site] }));
+        File.WriteAllText(local.Paths.Config, """{"listen":{"httpPort":8060}}""");
+        using (var publisher = new ConfigStore(_folder.Paths, log, primary))
+        using (var follower = new ConfigStore(local.Paths, log, replica))
+        {
+            primary.Check(publisher, CancellationToken.None);
+            replica.Check(follower, CancellationToken.None);
+            Assert.Single(follower.Current.Config.Sites);
+        }
+
+        File.Delete(_folder.Paths.Config);
+        File.Delete(local.Paths.Config);
+        File.Delete(file);
+        using var restarted = new ConfigStore(_folder.Paths, log, primary);
+        using var cached = new ConfigStore(local.Paths, log, replica);
+        primary.Check(restarted, CancellationToken.None);
+        replica.Check(cached, CancellationToken.None);
+        Assert.NotNull(restarted.SyncStatus.Problem);
+        Assert.NotNull(cached.SyncStatus.Problem);
+        Assert.False(File.Exists(file));
+        Assert.Equal(8050, restarted.Current.Config.Listen.HttpPort);
+        Assert.Equal(8060, cached.Current.Config.Listen.HttpPort);
+        Assert.Single(restarted.Current.Config.Sites);
+        Assert.Single(cached.Current.Config.Sites);
+
+        File.WriteAllText(file, """{"sites":[],"sites":[]}""");
+        replica.Check(cached, CancellationToken.None);
+        Assert.NotNull(cached.SyncStatus.Problem);
+        Assert.False(File.Exists(local.Paths.Config));
+        Assert.Single(cached.Current.Config.Sites);
+
+        File.Copy(_folder.Paths.LastGoodConfig, _folder.Paths.Config);
+        restarted.LookForChanges();
+        var blocked = Directory.CreateDirectory(file + ".new");
+        primary.Check(restarted, CancellationToken.None);
+        Assert.NotNull(restarted.SyncStatus.Problem);
+        Assert.Equal("""{"sites":[],"sites":[]}""", File.ReadAllText(file));
+        blocked.Delete();
+
+        primary.Check(restarted, CancellationToken.None);
+        replica.Check(cached, CancellationToken.None);
+        Assert.Null(restarted.FileError);
+        Assert.Null(restarted.SyncStatus.Problem);
+        Assert.Null(cached.FileError);
+        Assert.Null(cached.SyncStatus.Problem);
+        Assert.Equal(cached.Export(), File.ReadAllBytes(local.Paths.Config));
+        Assert.Equal(8060, cached.Current.Config.Listen.HttpPort);
+        Assert.Equal("Intranet", Assert.Single(cached.Current.Config.Sites).Name);
+    }
+
+    [Fact]
     public void Misconfigured_synchronization_does_not_silently_enable_local_edits()
     {
         var log = NullLogger<ConfigStore>.Instance;
@@ -364,6 +536,8 @@ public sealed class ConfigStoreTests : IDisposable
         using var shared = new TestFolder();
         using var local = new TestFolder();
         var log = NullLogger<ConfigStore>.Instance;
+        Edit("{}");
+        File.WriteAllText(local.Paths.Config, "{}");
         using var publisher = new ConfigStore(_folder.Paths, log, new ConfigSync("publisher", shared.Path, log));
         using var follower = new ConfigStore(local.Paths, log, new ConfigSync("follower", shared.Path, log));
         var publishing = publisher.WatchAsync();

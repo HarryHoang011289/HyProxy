@@ -11,6 +11,7 @@ public static class ConfigJson
         WriteIndented = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
+        AllowDuplicateProperties = false,
         // A misspelled setting must be reported, not silently ignored: it could be an access restriction.
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         PropertyNameCaseInsensitive = false,
@@ -49,6 +50,10 @@ public static class ConfigJson
         var where = ex.LineNumber is { } line ? $"Line {line + 1}: " : "";
         var path = ex.Path is { Length: > 1 } p ? $" (at {p[2..]})" : "";
         var message = ex.Message;
+        if (message.StartsWith("Duplicate ", StringComparison.Ordinal))
+        {
+            return $"{where}a setting is repeated{path}.";
+        }
 
         const string unmapped = "The JSON property '";
         if (message.StartsWith(unmapped, StringComparison.Ordinal))

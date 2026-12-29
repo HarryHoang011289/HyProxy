@@ -27,7 +27,6 @@ public sealed class ActiveConfig
         _sites = config.Sites.ToDictionary(site => site.Name, StringComparer.OrdinalIgnoreCase);
         Routes = [.. config.Sites.SelectMany(site => site.Hosts.Select(host => ToRoute(site, host)))];
         Clusters = [.. config.Sites.Select(ToCluster)];
-        HttpsPort = config.Listen.HttpsPort;
         LogQueryStrings = config.Log.QueryStrings;
     }
 
@@ -35,18 +34,20 @@ public sealed class ActiveConfig
     public RuleSet Rules { get; }
     public IReadOnlyList<RouteConfig> Routes { get; }
     public IReadOnlyList<ClusterConfig> Clusters { get; }
-    public int? HttpsPort { get; }
     public bool LogQueryStrings { get; }
 
     public SiteConfig? FindSite(string? name) => name is null ? null : _sites.GetValueOrDefault(name);
 
     /// <summary>The site a URL belongs to. The web server's own routing decides for real traffic; this is for the access test.</summary>
-    public SiteConfig? MatchSite(string host, string path) =>
-        (from site in _sites.Values
+    public SiteConfig? MatchSite(string host, string path)
+    {
+        host = HostPattern.CanonicalHost(host);
+        return (from site in _sites.Values
          from pattern in site.Hosts.Select(text => new HostPattern(text))
          where pattern.Matches(host) && new PathPattern(site.Path).Matches(path)
          orderby pattern.Order, site.Path.Length descending
          select site).FirstOrDefault();
+    }
 
     // The route table and the store are published separately. Never combine an old route with new policies.
     internal bool Owns(RouteConfig route) => route.Metadata?.GetValueOrDefault(RevisionKey) == _revision;
@@ -102,6 +103,7 @@ public sealed class ActiveConfig
     private static ClusterConfig ToCluster(SiteConfig site) => new()
     {
         ClusterId = site.Name,
+        Metadata = HealthProbe.Metadata(site),
         LoadBalancingPolicy = site.LoadBalancing switch
         {
             LoadBalancing.LeastBusy => LoadBalancingPolicies.LeastRequests,
@@ -150,7 +152,7 @@ public sealed class ActiveConfig
             {
                 Address = item.server.Address,
                 // Health checks ask for the site's own name, as visitors do. IIS needs it to pick the right site.
-                Host = site.SendOriginalHost && !site.Hosts[0].StartsWith('*') ? site.Hosts[0] : null,
+                Host = HealthProbe.HostFor(site),
                 Metadata = new Dictionary<string, string> { [FirstAvailablePolicy.PositionKey] = item.i.ToString() },
             },
             StringComparer.OrdinalIgnoreCase),

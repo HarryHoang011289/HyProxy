@@ -132,7 +132,9 @@ async function remove(rule, index, isSame) {
 /** Opens the editor for the rule at this position, or for a new one at the end of the list. */
 function edit(index) {
   const rule = state.config.rules[index] ?? { name: '', enabled: true, action: 'block', clients: [], sites: [], paths: [], servers: [] };
-  const isSame = remember(config => config.rules[index]);
+  // Ordering changes rule precedence. A concurrent site edit can also change
+  // which destinations are included by the checkboxes in this editor.
+  const isSame = remember(config => [config.rules, config.sites]);
   let read;
 
   openEditor(rule.name === '' ? 'Add rule' : `Edit ${rule.name}`, form => {
@@ -162,7 +164,10 @@ function edit(index) {
       form.field('paths', 'Paths', paths, 'One per line. /admin covers that folder and everything in it. * stands for anything, as in *.bak'),
       servers.element,
     ];
-  }, () => save(config => { config.rules[index ?? config.rules.length] = read(); }, isSame), () => `rules[${index ?? state.config.rules.length}].`);
+  }, () => {
+    const edited = read();
+    return save(config => { config.rules[index ?? config.rules.length] = edited; }, isSame);
+  }, () => `rules[${index ?? state.config.rules.length}].`);
 }
 
 /** Checkboxes for a set of names. None checked means any. */

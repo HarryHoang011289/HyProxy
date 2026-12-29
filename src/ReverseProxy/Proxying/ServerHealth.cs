@@ -1,8 +1,8 @@
 using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
-using ReverseProxy.Config;
 using ReverseProxy.Hosting;
+using Yarp.ReverseProxy.Configuration;
 using Yarp.ReverseProxy.Forwarder;
 using Yarp.ReverseProxy.Health;
 using Yarp.ReverseProxy.Model;
@@ -13,7 +13,7 @@ namespace ReverseProxy.Proxying;
 /// Decides which servers are up. Two sources: a regular check of one page on each server, and
 /// real requests, which take a server out of use the moment a connection to it fails.
 /// </summary>
-internal sealed class ServerHealth(IDestinationHealthUpdater updater, ConfigStore store, ILogger<ServerHealth> log)
+internal sealed class ServerHealth(IDestinationHealthUpdater updater, ILogger<ServerHealth> log)
     : IActiveHealthCheckPolicy, IPassiveHealthCheckPolicy
 {
     public const string PolicyName = "ServerHealth";
@@ -31,12 +31,20 @@ internal sealed class ServerHealth(IDestinationHealthUpdater updater, ConfigStor
     /// <summary>Called after each round of checks of one site.</summary>
     public void ProbingCompleted(ClusterState cluster, IReadOnlyList<DestinationProbingResult> probingResults)
     {
-        var requireSuccess = store.Current.Active.FindSite(cluster.ClusterId)?.HealthCheck.RequireSuccess == true;
+        var config = cluster.Model.Config;
+        var requireSuccess = HealthProbe.RequireSuccess(config);
         var results = new List<NewActiveDestinationHealth>(probingResults.Count);
         foreach (var result in probingResults)
         {
+            if (!HealthProbe.IsCurrent(result.Response, config))
+            {
+                continue;
+            }
+
             var server = result.Destination;
             var record = _records.GetOrCreateValue(server);
+            var changed = !HealthProbe.SamePolicy(record.LastProbe, config);
+            record.LastProbe = config;
             var problem = FindProblem(result, requireSuccess);
             if (problem is null)
             {
@@ -54,9 +62,9 @@ internal sealed class ServerHealth(IDestinationHealthUpdater updater, ConfigStor
                 record.AsksForWindowsSignIn = true;
             }
 
-            // Right after a start nothing is known about the server yet, so believe the first result.
+            // Believe the first result on startup or when checking a different page, host, headers or policy.
             var down = record.Failures >= FailuresUntilDown
-                || (record.Failures > 0 && server.Health.Active != DestinationHealth.Healthy);
+                || (record.Failures > 0 && (changed || server.Health.Active != DestinationHealth.Healthy));
             Report(cluster, server, record, down);
             results.Add(new NewActiveDestinationHealth(server, down ? DestinationHealth.Unhealthy : DestinationHealth.Healthy));
         }
@@ -106,7 +114,7 @@ internal sealed class ServerHealth(IDestinationHealthUpdater updater, ConfigStor
                 : Failure.Describe(result.Exception);
         }
 
-        var ok = requireSuccess ? response.IsSuccessStatusCode : (int)response.StatusCode < 500;
+        var ok = HealthProbe.IsUp(response, requireSuccess);
         return ok ? null : $"The check page answered with status {(int)response.StatusCode}";
     }
 
@@ -136,6 +144,7 @@ internal sealed class ServerHealth(IDestinationHealthUpdater updater, ConfigStor
     private sealed class Record
     {
         public int Failures;
+        public ClusterConfig? LastProbe;
         public string? Problem;
         public bool IsDown;
         public bool AsksForWindowsSignIn;

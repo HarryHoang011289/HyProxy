@@ -1,31 +1,62 @@
 // Edit rules and sites as a single change. Row identity survives removal and insertion.
 const key = value => value.trim().toLowerCase();
 
+// Like the settings validator, accept a missing scheme and ignore trailing
+// slashes and default ports. Keep invalid input for field-level errors on save.
+function serverKey(value) {
+  const text = key(value);
+  try {
+    const full = text.includes('://') ? text : 'http://' + text;
+    const url = new URL(full);
+    // .NET keeps Unicode and punycode server names distinct. Only use the
+    // browser's URL parser for the port and path, never to rewrite the host.
+    const host = full.slice(url.protocol.length + 2).split('/', 1)[0].replace(/:\d+$/, '');
+    return url.protocol + '//' + host + (url.port ? ':' + url.port : '') + url.pathname.toLowerCase().replace(/\/+$/, '');
+  } catch {
+    return text;
+  }
+}
+
+// A rule can lose a site/server pair even when its own lists stay identical.
+function coverage(rule, sites) {
+  const names = new Set(rule.sites.map(key));
+  const addresses = new Set(rule.servers.map(serverKey));
+  const pairs = new Map();
+  for (const site of sites) {
+    if (names.size && !names.has(key(site.name))) continue;
+    for (const { address, enabled } of site.servers) {
+      if (enabled === false || !addresses.has(serverKey(address))) continue;
+      pairs.set(JSON.stringify([key(site.name), serverKey(address)]), `${site.name.trim()} on ${address.trim()}`);
+    }
+  }
+  return pairs;
+}
+
 export function changeSite(config, index, edited, originalAddresses = []) {
+  const before = [...config.sites];
   const old = config.sites[index];
   if (edited) {
     config.sites[index ?? config.sites.length] = edited;
   } else {
     config.sites.splice(index, 1);
   }
-  if (!old) return [];
-
   const names = new Map(config.sites.map(site => [key(site.name), site.name.trim()]));
-  const addresses = new Map(config.sites.flatMap(site => site.servers.map(server => [key(server.address), server.address.trim()])));
+  const addresses = new Map(config.sites.flatMap(site => site.servers.map(server => [serverKey(server.address), server.address.trim()])));
   const renamed = new Map();
   originalAddresses.forEach((address, position) => {
-    if (address) renamed.set(key(address), edited.servers[position].address.trim());
+    if (address) renamed.set(serverKey(address), edited.servers[position].address.trim());
   });
 
   const affected = [];
   config.rules = config.rules.flatMap(rule => {
     const sites = rule.sites.map(name =>
-      edited && key(name) === key(old.name) ? edited.name.trim() : names.get(key(name))).filter(Boolean);
+      old && edited && key(name) === key(old.name) ? edited.name.trim() : names.get(key(name))).filter(Boolean);
     const servers = rule.servers.map(address => {
       // A rule scoped to the edited site follows its server. Global rules retain
       // a shared address while another site still uses it.
-      const local = rule.sites.length === 1 && key(rule.sites[0]) === key(old.name);
-      return (local && renamed.get(key(address))) || addresses.get(key(address)) || renamed.get(key(address));
+      const local = old && rule.sites.length === 1 && key(rule.sites[0]) === key(old.name);
+      const id = serverKey(address);
+      return (local && renamed.get(id)) || addresses.get(id) || renamed.get(id);
     }).filter(Boolean);
 
     // Empty conditions mean "any". Never turn a restricted rule into an unrestricted one.
@@ -33,11 +64,21 @@ export function changeSite(config, index, edited, originalAddresses = []) {
       affected.push('Remove rule "' + rule.name + '"');
       return [];
     }
-    if (sites.length !== rule.sites.length || servers.length !== rule.servers.length ||
-        servers.some((address, i) => address !== rule.servers[i])) {
+    const updated = { ...rule, sites, servers };
+    const changes = [];
+    if (rule.servers.length) {
+      const was = coverage(rule, before);
+      const now = coverage(updated, config.sites);
+      for (const [id, label] of was) if (!now.has(id)) changes.push('no longer covers ' + label);
+      for (const [id, label] of now) if (!was.has(id)) changes.push('now covers ' + label);
+    }
+    if (changes.length) {
+      affected.push(`The ${rule.action} rule "${rule.name}" ${changes.join(', ')}`);
+    } else if (sites.length !== rule.sites.length || servers.length !== rule.servers.length ||
+        servers.some((address, i) => serverKey(address) !== serverKey(rule.servers[i]))) {
       affected.push('Change rule "' + rule.name + '"');
     }
-    return [{ ...rule, sites, servers }];
+    return [updated];
   });
   return affected;
 }

@@ -38,14 +38,81 @@ test('a shared address survives in global rules but a scoped rule follows the ed
   assert.deepEqual(config.rules.map(rule => rule.name), ['Shared']);
 });
 
+test('multi-site and global rules warn about lost coverage even when their lists stay unchanged', () => {
+  const config = setup();
+  config.sites[1] = site('Other', 'a');
+  config.rules[0].sites.push('OTHER');
+  config.rules.push({ name: 'Shared', action: 'allow', sites: [], servers: ['A'] });
+  const changes = changeSite(config, 0, site('Intranet', 'd', 'b'), ['a', 'b']);
+  assert.deepEqual(changes, [
+    'The block rule "Block" no longer covers Intranet on a',
+    'The allow rule "Shared" no longer covers Intranet on a',
+  ]);
+  assert.deepEqual(config.rules.map(rule => rule.servers), [['a'], ['a']]);
+});
+
+test('server aliases are normalized before comparing newly covered site and server pairs', () => {
+  const config = setup();
+  config.rules[0].sites = [];
+  assert.deepEqual(changeSite(config, undefined, site('Public', 'HTTP://A:80/')),
+    ['The block rule "Block" now covers Public on HTTP://A:80/']);
+  assert.deepEqual(changeSite(config, 2, site('Public', 'a'), ['HTTP://A:80/']), []);
+});
+
+test('Unicode and punycode server names remain distinct rule targets across unrelated edits', () => {
+  const unicode = 'http://büro.test';
+  const ascii = 'http://xn--bro-hoa.test';
+  const config = {
+    sites: [site('Intranet', unicode), site('Other', ascii), site('Third', 'c')],
+    rules: [{ name: 'Block', action: 'block', sites: ['Intranet'], servers: [unicode] }],
+  };
+  assert.deepEqual(changeSite(config, 2, site('Third', 'd'), ['c']), []);
+  assert.deepEqual(config.rules[0].servers, [unicode]);
+  config.rules[0].sites = [];
+  assert.deepEqual(changeSite(config, 0, site('Intranet', ascii), [unicode]),
+    [`The block rule "Block" no longer covers Intranet on ${unicode}, now covers Intranet on ${ascii}, now covers Other on ${ascii}`]);
+});
+
+test('a renamed backend cannot silently extend a rule to an existing site', () => {
+  const config = setup();
+  config.rules[0].sites.push('Other');
+  const changes = changeSite(config, 0, site('Intranet', 'c', 'b'), ['a', 'b']);
+  assert.match(changes[0], /now covers Other on c/);
+});
+
 test('headers preserve punctuation and reject duplicate names', () => {
   assert.equal(parseHeaders('X-Info: a, b; c:d')['X-Info'], 'a, b; c:d');
   assert.throws(() => parseHeaders('X-Test: one\nx-test: two'));
   assert.throws(() => parseHeaders('bad line'));
 });
 
-globalThis.sessionStorage = { getItem: () => null };
-const { state, remember, save, replaceConfig, refresh } = await import('../../src/ReverseProxy/Admin/Ui/state.js');
+globalThis.sessionStorage = { getItem: () => null, removeItem() {}, setItem() {} };
+const { state, remember, save, replaceConfig, refresh, forget } = await import('../../src/ReverseProxy/Admin/Ui/state.js');
+const { ApiError, call, useKey } = await import('../../src/ReverseProxy/Admin/Ui/api.js');
+
+test('a broken settings response cannot publish live status without matching settings', async t => {
+  forget();
+  const broken = [
+    new Response('{"version":"new","config":'),
+    new Response(''),
+    { ok: true, status: 200, text: async () => { throw new Error('Connection closed'); } },
+    Response.json({ version: 'new', config: null }),
+  ];
+  for (const reply of broken) {
+    const send = t.mock.method(globalThis, 'fetch', async path => path.startsWith('/api/live')
+      ? Response.json({ version: 'new', requests: [{ id: 1 }] }) : reply);
+    await assert.rejects(refresh(), ApiError);
+    assert.equal(send.mock.callCount(), 2);
+    assert.deepEqual(state, { config: null, version: '', live: null, requests: [] });
+    send.mock.restore();
+  }
+});
+
+test('account and sign-out endpoints accept successful responses with no body', async t => {
+  t.mock.method(globalThis, 'fetch', async path => new Response(null, { status: path === '/api/sign-out' ? 200 : 204 }));
+  assert.equal(await call('DELETE', '/api/accounts/old'), null);
+  assert.equal(await call('POST', '/api/sign-out'), null);
+});
 
 test('a conflicting rule edit cancels the retry of a site deletion', async t => {
   Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
@@ -81,6 +148,122 @@ test('a delayed poll cannot overwrite a completed save', async t => {
   await reading.promise;
   state.version = 'saved';
   release.resolve();
-  await waiting;
+  assert.equal(await waiting, false);
   assert.equal(state.version, 'saved');
+  assert.equal(state.live.version, undefined);
+});
+
+test('sign-out invalidates an entire in-flight update including traffic, then sign-in starts clean', async t => {
+  useKey('first');
+  Object.assign(state, { version: 'old', config: setup(), live: { started: 1 }, requests: [{ id: 45 }] });
+  const reading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (path, { signal, headers }) => {
+    if (headers.Authorization === 'Bearer second') {
+      if (path === '/api/live?after=0') return Response.json({ version: 'new', started: 1, requests: [{ id: 80 }] });
+      return Response.json({ version: 'new', config: setup() });
+    }
+    if (path.startsWith('/api/live')) return Response.json({ version: 'stale', started: 1, requests: [{ id: 46 }] });
+    reading.resolve(signal);
+    await release.promise;
+    return Response.json({ version: 'stale', config: setup() });
+  });
+  const waiting = refresh();
+  const pending = await reading.promise;
+  forget();
+  assert.equal(pending.aborted, true);
+  assert.deepEqual(state, { config: null, version: '', live: null, requests: [] });
+  useKey('second');
+  assert.equal(await refresh(), true);
+  release.resolve();
+  assert.equal(await waiting, false);
+  assert.equal(state.version, 'new');
+  assert.equal(state.live.version, 'new');
+  assert.deepEqual(state.requests, [{ id: 80 }]);
+  forget();
+});
+
+test('pending writes and conflict retries cannot restore or use a signed-out session', async t => {
+  for (const operation of ['save', 'restore', 'retry']) {
+    useKey('first');
+    Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+    const reading = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const send = t.mock.method(globalThis, 'fetch', async () => {
+      reading.resolve();
+      await release.promise;
+      return operation === 'retry' ? Response.json({}, { status: 409 }) : Response.json({ version: 'stale', config: setup() });
+    });
+    const write = operation === 'restore' ? replaceConfig('restore', {}, 'old') : save(() => {});
+    await reading.promise;
+    forget();
+    release.resolve();
+    await assert.rejects(write, { status: 401 });
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(state.config, null);
+    send.mock.restore();
+  }
+});
+
+test('a delayed conflict reload uses the newer poll to detect a concurrent edit', async t => {
+  Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+  const reading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const send = t.mock.method(globalThis, 'fetch', async (path, { method }) => {
+    if (method === 'PUT') return Response.json({}, { status: 409 });
+    reading.resolve();
+    await release.promise;
+    return Response.json({ version: 'intermediate', config: setup() });
+  });
+  const waiting = save(config => config.rules.pop(), remember(config => config.rules));
+  await reading.promise;
+  state.version = 'newer';
+  state.config.rules[0].action = 'allow';
+  release.resolve();
+  await assert.rejects(waiting, { status: 409 });
+  assert.equal(send.mock.callCount(), 2);
+  assert.equal(state.version, 'newer');
+  assert.equal(state.config.rules[0].action, 'allow');
+});
+
+test('a successful write arriving after a newer update is never applied or retried', async t => {
+  for (const operation of ['save', 'import']) {
+    Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+    const release = Promise.withResolvers();
+    const send = t.mock.method(globalThis, 'fetch', () => release.promise);
+    const waiting = operation === 'save' ? save(() => {}) : replaceConfig('import', {}, 'old');
+    state.version = 'latest';
+    release.resolve(Response.json({ version: 'earlier', config: setup() }));
+    await assert.rejects(waiting, { status: 409 });
+    assert.equal(state.version, 'latest');
+    assert.equal(send.mock.callCount(), 1);
+    send.mock.restore();
+  }
+});
+
+test('a write may retry once against an unrelated change, keeping both edits', async t => {
+  Object.assign(state, { version: 'old', config: setup(), live: { sync: { role: 'standalone' } } });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (path, { method, body }) => {
+    calls.push(method);
+    if (calls.length === 1) return Response.json({}, { status: 409 });
+    if (method === 'GET') return Response.json({ version: 'fresh', config: { ...setup(), log: { enabled: true } } });
+    const { basedOn, config } = JSON.parse(body);
+    assert.equal(basedOn, 'fresh');
+    return Response.json({ version: 'saved', config });
+  });
+  await save(config => config.rules.pop(), remember(config => config.rules));
+  assert.deepEqual(calls, ['PUT', 'GET', 'PUT']);
+  assert.equal(state.config.log.enabled, true);
+  assert.deepEqual(state.config.rules, []);
+});
+
+test('live status and settings from different versions wait for the next poll', async t => {
+  Object.assign(state, { version: 'old', config: setup(), live: { version: 'old' }, requests: [] });
+  t.mock.method(globalThis, 'fetch', async path => Response.json(path.startsWith('/api/live')
+    ? { version: 'first', requests: [{ id: 1 }] } : { version: 'second', config: setup() }));
+  assert.equal(await refresh(), false);
+  assert.equal(state.live.version, 'old');
+  assert.equal(state.version, 'old');
+  assert.deepEqual(state.requests, []);
 });

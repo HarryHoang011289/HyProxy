@@ -16,7 +16,9 @@ Map the user action to its page module in `src/ReverseProxy/Admin/Ui`, the reque
 ## Handle edits
 
 - Use `form.js` to associate server field paths with controls. Use `state.js` to save a cloned configuration against its version. Capture every affected section with `remember` before editing. A 409 allows one refresh and retry when those sections are unchanged. Full imports and restores keep the operator's original version and never retry automatically.
-- Keep delayed polls from replacing newer saves. Handle follower mode and session expiry explicitly.
+- Keep delayed polls from replacing newer saves. Use the session abort signal for pending work. Publish live data and settings together only when their versions agree. Exercise follower mode, interrupted responses, sign-out and re-login.
+- Display both `wanted` and `open` from live listener status. Send unsaved host aliases, original-host preference, path, validated request headers and strictness to the server test.
+- Compare effective site and server pairs for multi-site rules even when their address list stays unchanged.
 - Keep site and rule transformations in `site-edit.js`. Track original row addresses through insertions and deletions, preserve shared references and show affected rules before saving. Empty conditions mean any value, so losing the last reference must never silently expand a rule.
 
 ## Test the interaction

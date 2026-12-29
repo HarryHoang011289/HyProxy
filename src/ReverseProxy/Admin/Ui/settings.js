@@ -13,7 +13,9 @@ export function open(page) {
   fill(page, h('header', {}, h('h1', {}, title)), portForm(ports), logForm(), passwordForm(), about(), configHistory(sync));
 
   const drawPorts = drawWhenChanged(items => fill(ports, items.map(port => h('div', { class: 'answer' },
-    icon(port.problem !== null ? 'error' : port.warning !== null ? 'warning' : port.open === null ? 'off' : 'ok'), h('span', {}, `${port.name}: ${portState(port)}`)))));
+    icon(port.problem !== null ? 'error' : port.warning !== null || port.wanted !== port.open ? 'warning' : port.open === null ? 'off' : 'ok'),
+    h('span', {}, h('strong', {}, port.name), ` · Configured ${port.wanted ?? 'off'} · Active ${port.open ?? 'none'}`,
+      port.problem && `. ${port.problem} The proxy keeps trying.`, port.warning && `. ${port.warning}`)))));
   return () => {
     drawPorts(state.live.ports);
     const { role, problem } = state.live.sync;
@@ -27,14 +29,6 @@ export function open(page) {
   };
 }
 
-function portState({ open, problem, warning }) {
-  if (problem !== null) {
-    return `${problem} ${open === null ? 'The proxy keeps trying.' : `Still using port ${open}.`}`;
-  }
-
-  return warning ?? (open === null ? 'switched off' : `listening on port ${open}`);
-}
-
 /** A form that saves one part of the settings: "listen" or "log". */
 function section(part, heading, build, read) {
   const form = new Form();
@@ -45,9 +39,10 @@ function section(part, heading, build, read) {
     onsubmit: event => {
       event.preventDefault();
       form.clear();
-      busy(button, () => save(config => { config[part] = read(); }, isSame)).then(() => {
+      const edited = read();
+      busy(button, () => save(config => { config[part] = edited; }, isSame)).then(() => {
         isSame = remember(config => config[part]);
-        toast('Saved. The change is already in effect.');
+        toast(part === 'listen' ? 'Saved. Check the active ports above.' : 'Saved. The change is already in effect.');
       }, error => form.showError(error));
     },
   }, build(form), h('div', { class: 'buttons' }, button), form.general));

@@ -162,6 +162,24 @@ public class AdminPageTests
         Assert.Equal(96, live["metrics"]!["day"]!["counts"]!.AsArray().Count);
     }
 
+    [Theory]
+    [InlineData("sites")]
+    [InlineData("Sites")]
+    [InlineData("s\\u0069tes")]
+    public async Task Repeated_properties_in_a_save_request_are_rejected_before_any_settings_change(string repeated)
+    {
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config());
+        using var browser = await SignInAsync(proxy);
+        var store = proxy.Server.Store;
+        var before = store.Current;
+        var json = $$"""{"config":{"sites":[],"{{repeated}}":[]},"basedOn":"{{before.Version}}"}""";
+        using var body = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+        using var response = await browser.PutAsync("/api/config", body, Token);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Same(before, store.Current);
+        Assert.Empty(store.History());
+    }
+
     [Fact]
     public async Task Settings_can_be_changed_and_problems_name_their_field()
     {
@@ -254,20 +272,45 @@ public class AdminPageTests
         Assert.Equal(["up", "down"], live["sites"]![0]!["servers"]!.AsArray().Select(server => (string?)server!["state"]));
         Assert.Contains("1 of 2 servers is down", (string?)live["notices"]![0]!["text"]);
         Assert.Equal(proxy.HttpPort, (int)live["ports"]![0]!["open"]!);
+        Assert.Equal(proxy.HttpPort, (int)live["ports"]![0]!["wanted"]!);
         Assert.Equal(3, live["history"]!.AsArray().Sum(slice => (int)slice!["ok"]!));
         Assert.Single((await GetAsync(browser, "/api/live?after=3"))["requests"]!.AsArray());
         Assert.Contains((await GetAsync(browser, "/api/events")).AsArray(), item => ((string?)item!["message"])!.Contains("is down"));
     }
 
     [Fact]
+    public async Task Manual_checks_apply_probe_settings_and_validate_headers()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        backend.HealthStatus = 404;
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config());
+        using var browser = await SignInAsync(proxy);
+        var options = new
+        {
+            address = backend.Address, hosts = new[] { "*.example.test", "app.example.test" },
+            sendOriginalHost = true, path = "/health?full=1", requireSuccess = true,
+            requestHeaders = new Dictionary<string, string> { ["X-Region"] = "East" },
+        };
+        var strict = await PostAsync(browser, "/api/test-server", options);
+        Assert.False((bool)strict["ok"]!);
+        Assert.Contains("404", (string?)strict["message"]);
+        var probe = Assert.Single(backend.Probes);
+        Assert.Equal(("app.example.test", "/health?full=1", "East"), (probe.Host, probe.Target, probe.Headers["X-Region"]));
+        var relaxed = await PostAsync(browser, "/api/test-server", options with { sendOriginalHost = false, requireSuccess = false });
+        Assert.True((bool)relaxed["ok"]!);
+        Assert.Equal($"127.0.0.1:{backend.Port}", backend.Probes.Last().Host);
+        var rejected = await PostAsync(browser, "/api/test-server", options with { requestHeaders = new() { ["Cookie"] = "bad" } });
+        Assert.False((bool)rejected["ok"]!);
+        Assert.Equal(2, backend.Probes.Count);
+        Assert.Empty(backend.Requests);
+    }
+
+    [Fact]
     public async Task The_server_test_tells_what_is_wrong()
     {
         await using var good = await TestBackend.StartAsync();
-        await using var failing = await TestBackend.StartAsync(handler: context =>
-        {
-            context.Response.StatusCode = 500;
-            return Task.CompletedTask;
-        });
+        await using var failing = await TestBackend.StartAsync();
+        failing.HealthStatus = 500;
         using var windows = new RawServer("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         await using var proxy = await TestProxy.StartAsync(TestProxy.Config());
         using var browser = await SignInAsync(proxy);
@@ -279,7 +322,7 @@ public class AdminPageTests
         }
 
         Assert.StartsWith("It answered with status 200", (await TestAsync($"127.0.0.1:{good.Port}")).Item2);
-        Assert.Equal(("intranet.example.com", "/health"), (good.Requests.Single().Host, good.Requests.Single().Target));
+        Assert.Equal(("intranet.example.com", "/health"), (good.Probes.Single().Host, good.Probes.Single().Target));
         Assert.False((await TestAsync(failing.Address)).Item1);
         Assert.Contains("Windows sign-in", (await TestAsync(windows.Address)).Item2);
         Assert.Equal((false, "Connection refused: nothing is listening on that port."), await TestAsync($"http://127.0.0.1:{TestPorts.Next()}"));

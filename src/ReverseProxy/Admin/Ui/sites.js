@@ -140,8 +140,11 @@ function edit(index) {
     const name = h('input', { value: site.name, maxlength: 60, placeholder: 'Intranet' });
     const hosts = lines(site.hosts, 2);
     const servers = serverRows(form, site.servers, () => ({
-      host: readLines(hosts).find(host => !host.startsWith('*')) ?? '',
+      hosts: readLines(hosts),
+      sendOriginalHost: originalHost.control.checked,
       path: healthPath.value,
+      requireSuccess: strict.control.checked,
+      requestHeaders: parseHeaders(requestHeaders.value),
       acceptAnyCertificate: anyCertificate.control.checked,
     }), rowCount => { together.hidden = rowCount < 2; });
     originals = servers.originals;
@@ -193,7 +196,7 @@ function edit(index) {
         originalHost.field, anyCertificate.field,
         form.field('timeoutSeconds', 'Give up after this many seconds without data', timeout, 'Also closes WebSockets that are silent for so long.'),
         form.field('requestsPerMinute', 'Requests per minute per client IP', limit, '0 means unlimited. Counts reset each minute on each proxy.'),
-        form.field('requestHeaders', 'Set request headers', requestHeaders, 'One per line, for example X-Site: Intranet. Keep secrets out of settings.'),
+        form.field('requestHeaders', 'Set request headers', requestHeaders, 'One per line, for example X-Site: Intranet. These also go to health checks and manual tests. Keep secrets out of settings.'),
         form.field('responseHeaders', 'Set response headers', responseHeaders, 'One per line, for example X-Frame-Options: SAMEORIGIN. Existing values are replaced.'),
         check.field,
         h('div', { class: 'side-by-side' },

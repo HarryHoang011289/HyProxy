@@ -1,3 +1,4 @@
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -5,9 +6,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ReverseProxy.Admin;
 using ReverseProxy.Config;
 using ReverseProxy.Hosting;
+using ReverseProxy.Tls;
 
 namespace ReverseProxy;
 
@@ -20,7 +23,9 @@ internal static class CommandLine
           ReverseProxy.exe set-password    Sets the password of the admin page
           ReverseProxy.exe check           Checks config.json and lists what is wrong with it
           ReverseProxy.exe show            Shows the settings the way the proxy understands them
-          ReverseProxy.exe init            Creates config.json, unless there already is one
+          ReverseProxy.exe certificate --host <name>
+                                           Shows the selected exact-name certificate thumbprint as JSON
+          ReverseProxy.exe init            Creates config.json in a new installation
               --allow <addresses>          Who may connect, separated by commas: 10.0.0.0/8,192.168.1.20
               --http-port <port>           Default 80; 0 turns HTTP off
               --https-port <port>          Default 443; 0 turns HTTPS off
@@ -64,6 +69,8 @@ internal static class CommandLine
                     return Check(paths, show: false);
                 case "show":
                     return Check(paths, show: true);
+                case "certificate":
+                    return ShowCertificate(options.GetValueOrDefault("host"));
                 case "init":
                     return Initialize(paths, options);
                 case "version":
@@ -96,15 +103,16 @@ internal static class CommandLine
             if (args[i].StartsWith("--", StringComparison.Ordinal))
             {
                 var name = args[i][2..];
-                if (!KnownOptions.Contains(name) || i + 1 == args.Length)
+                var known = KnownOptions.Contains(name) || (command == "certificate" && name == "host");
+                if (!known || i + 1 == args.Length)
                 {
-                    error = KnownOptions.Contains(name) ? $"{args[i]} needs a value." : $"{args[i]} is not a known option.";
+                    error = known ? $"{args[i]} needs a value." : $"{args[i]} is not a known option.";
                     return false;
                 }
 
                 options[name] = args[++i];
             }
-            else if (i == 0 && args[i] is "run" or "set-password" or "check" or "show" or "init" or "version")
+            else if (i == 0 && args[i] is "run" or "set-password" or "check" or "show" or "init" or "version" or "certificate")
             {
                 command = args[i];
             }
@@ -117,6 +125,30 @@ internal static class CommandLine
 
         return true;
     }
+
+    private static int ShowCertificate(string? host)
+    {
+        if (host is null || Uri.CheckHostName(host) != UriHostNameType.Dns)
+        {
+            Console.Error.WriteLine("Use certificate --host with an exact DNS name.");
+            return 2;
+        }
+
+        using var catalog = new CertificateCatalog(StoreLocation.LocalMachine, TimeProvider.System, NullLogger<CertificateCatalog>.Instance);
+        if (catalog.StoreError is { } error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+
+        Console.WriteLine(JsonSerializer.Serialize(new { thumbprint = ExactCertificateThumbprint(catalog, host) }, ShowOptions));
+        return 0;
+    }
+
+    // Enrollment manages exact names only. A matching wildcard must never suppress a renewal.
+    internal static string? ExactCertificateThumbprint(CertificateCatalog catalog, string host) =>
+        catalog.Find(host) is { } entry && entry.Names.Contains(host, StringComparer.OrdinalIgnoreCase)
+            ? entry.Certificate.Thumbprint : null;
 
     private static async Task RunServerAsync(AppPaths paths)
     {
@@ -221,6 +253,12 @@ internal static class CommandLine
             return 0;
         }
 
+        if (ConfigFile.HasRecoveryData(paths))
+        {
+            Console.Error.WriteLine($"{paths.Config} is missing. Restore config.last-good.json or a backup before continuing.");
+            return 1;
+        }
+
         var config = new ProxyConfig();
         var allow = options.GetValueOrDefault("allow")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
         config = config with
@@ -242,7 +280,7 @@ internal static class CommandLine
         }
 
         Directory.CreateDirectory(paths.Data);
-        ConfigStore.WriteSafely(paths.Config, ConfigJson.Write(tidy));
+        ConfigFile.WriteSafely(paths.Config, ConfigJson.Write(tidy), overwrite: false);
         Console.WriteLine($"{paths.Config} was created.");
         return 0;
 

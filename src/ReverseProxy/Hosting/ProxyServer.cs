@@ -35,6 +35,11 @@ public sealed class ProxyServer : IAsyncDisposable
     {
         _time = time;
         _log = loggerFactory.CreateLogger<ProxyServer>();
+        Port[] listeners = [Http, Https, _admin, _adminIpv6];
+        foreach (var listener in listeners)
+        {
+            listener.Group = listeners;
+        }
         Paths = paths;
         Events = events;
         Store = new ConfigStore(paths, loggerFactory.CreateLogger<ConfigStore>());

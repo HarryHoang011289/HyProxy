@@ -22,7 +22,15 @@ internal sealed class DiagnosticsApi(ConfigStore store)
     private async Task<IResult> TestServerAsync(TestServerRequest request, CancellationToken cancellationToken)
     {
         // Reuse the normal checks, so the answer matches what saving would say.
-        var site = new SiteConfig { Name = "test", Hosts = ["test"], Servers = [new ServerConfig { Address = request.Address }], HealthCheck = new HealthCheckSettings { Path = request.Path } };
+        var site = new SiteConfig
+        {
+            Name = "test",
+            Hosts = request.Hosts is { Count: > 0 } ? request.Hosts : [request.Host.Length > 0 ? request.Host : "*"],
+            SendOriginalHost = request.SendOriginalHost,
+            RequestHeaders = request.RequestHeaders ?? new Dictionary<string, string>(),
+            Servers = [new ServerConfig { Address = request.Address }],
+            HealthCheck = new HealthCheckSettings { Path = request.Path, RequireSuccess = request.RequireSuccess },
+        };
         var (tidy, problems) = ConfigCheck.Run(store.Current.Config with { Sites = [site], Rules = [] });
         if (problems.FirstOrDefault(problem => problem.Field.StartsWith("sites", StringComparison.Ordinal)) is { } invalid)
         {
@@ -37,11 +45,7 @@ internal sealed class DiagnosticsApi(ConfigStore store)
         }
 
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
-        using var message = new HttpRequestMessage(HttpMethod.Get, tidy.Sites[0].Servers[0].Address + tidy.Sites[0].HealthCheck.Path);
-        if (request.Host.Length > 0 && Uri.CheckHostName(request.Host) == UriHostNameType.Dns)
-        {
-            message.Headers.Host = request.Host;
-        }
+        using var message = HealthProbe.Test(tidy.Sites[0]);
 
         var started = Stopwatch.GetTimestamp();
         try
@@ -54,7 +58,8 @@ internal sealed class DiagnosticsApi(ConfigStore store)
                 return Results.Json(new { Ok = false, Message = $"{answered} It asks for Windows sign-in (NTLM or Kerberos), which can't pass through this proxy." }, ConfigJson.Options);
             }
 
-            return Results.Json(new { Ok = status < 500, Message = status < 500 ? answered : $"{answered} That means something is wrong on the server." }, ConfigJson.Options);
+            var ok = HealthProbe.IsUp(response, request.RequireSuccess);
+            return Results.Json(new { Ok = ok, Message = ok ? answered : $"{answered} This status fails the health check." }, ConfigJson.Options);
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
@@ -82,7 +87,9 @@ internal sealed class DiagnosticsApi(ConfigStore store)
         static IResult Answer(bool allowed, string message) => Results.Json(new { Allowed = allowed, Message = message }, ConfigJson.Options);
     }
 
-    private sealed record TestServerRequest(string Address, string Host = "", string Path = "/", bool AcceptAnyCertificate = false);
+    private sealed record TestServerRequest(string Address, string Host = "", string Path = "/", bool AcceptAnyCertificate = false,
+        IReadOnlyList<string>? Hosts = null, bool SendOriginalHost = true, bool RequireSuccess = false,
+        IReadOnlyDictionary<string, string>? RequestHeaders = null);
 
     private sealed record TestAccessRequest(string Client, string Url);
 }

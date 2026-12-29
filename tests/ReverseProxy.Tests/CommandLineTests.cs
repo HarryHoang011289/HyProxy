@@ -43,6 +43,22 @@ public sealed class CommandLineTests : IDisposable
         Assert.Equal(before, File.ReadAllText(_folder.Paths.Config));
     }
 
+    [Fact]
+    public async Task Init_refuses_to_replace_missing_settings_with_defaults_on_an_existing_installation()
+    {
+        File.WriteAllText(_folder.Paths.LastGoodConfig, """{"listen":{"httpPort":8081}}""");
+        var result = await RunAsync("init");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("Restore", result.Error);
+        Assert.False(File.Exists(_folder.Paths.Config));
+        Assert.Contains("8081", File.ReadAllText(_folder.Paths.LastGoodConfig));
+
+        Directory.CreateDirectory(_folder.Paths.Backups);
+        File.Delete(_folder.Paths.LastGoodConfig);
+        Assert.Equal(1, (await RunAsync("init")).Code);
+        Assert.False(File.Exists(_folder.Paths.Config));
+    }
+
     [Theory]
     [InlineData("init --allow 10.0.0", "allowedClients[2]")]
     [InlineData("init --http-port abc", "listen.httpPort")]

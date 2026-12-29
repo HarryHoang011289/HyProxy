@@ -49,10 +49,12 @@ internal sealed class ProxyApp : IAsyncDisposable
         services.AddSingleton(monitor);
         services.AddSingleton(trafficLog);
         services.AddSingleton(time);
+        services.AddSingleton(https);
         services.AddSingleton<ProxyPipeline>();
         services.AddSingleton<RequestLimit>();
         services.AddSingleton<ServerRetry>();
         services.AddSingleton<ServerHealth>();
+        services.AddSingleton<IProbingRequestFactory, HealthProbe>();
         services.AddSingleton<IActiveHealthCheckPolicy>(provider => provider.GetRequiredService<ServerHealth>());
         services.AddSingleton<IPassiveHealthCheckPolicy>(provider => provider.GetRequiredService<ServerHealth>());
         services.AddSingleton<IClusterChangeListener, CheckChangedSites>();

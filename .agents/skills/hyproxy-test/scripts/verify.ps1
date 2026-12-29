@@ -60,6 +60,7 @@ try {
     }
     if ($Suite -in 'All', 'PowerShell') {
         $shell = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File')
+        Invoke-HyProxyCheck powershell.exe ($shell + 'tests/scripts/install.tests.ps1')
         Invoke-HyProxyCheck powershell.exe ($shell + 'tests/scripts/renew-certificate.tests.ps1')
         Invoke-HyProxyCheck powershell.exe ($shell + @('tests/scripts/diagnose.tests.ps1', '-ProxyPath',
             (Join-Path $root 'src/ReverseProxy/bin/Release/net10.0/ReverseProxy.exe')))

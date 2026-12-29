@@ -5,7 +5,7 @@ By default every server runs independently. To use one source of settings, desig
 ## Set up
 
 1. Create a dedicated shared folder that supports exclusive file handles and file replacement. Give the publisher permission to read, create, replace and delete files there. Give followers read access only. Use a UNC path accessible to the actual Windows service identities. Only trusted operators should have write access because the folder controls traffic on every follower.
-2. On the publisher, check the local configuration first. Set these two environment variables for the service process and restart it.
+2. On the publisher, check the local configuration with `ReverseProxy.exe check` first. The publisher requires an explicit `config.json` even on a new machine. Set these two environment variables for the service process and restart it.
 
    | Variable | Value |
    | --- | --- |
@@ -16,9 +16,10 @@ By default every server runs independently. To use one source of settings, desig
 4. On each follower, verify the local listen address and ports in `config.json`. Before first use, keep it out of the traffic pool until it has received the shared settings. Set the same directory and set `HYPROXY_SYNC_ROLE` to `follower`. Restart the service, confirm the status and verify the sites and rules before sending traffic.
 5. Make all shared changes on the publisher. To roll back across the group, restore a backup on the publisher. To return a machine to independent operation, remove both variables and restart with its last locally cached settings.
 
-For a foreground test in PowerShell, set the variables in the launching shell. Use a separate local data folder prepared for that instance.
+For a foreground test in PowerShell, prepare a separate local data folder before setting the variables in the launching shell. Both roles need local settings. For a brand new folder, run `init` with the intended listen address and unused ports. Omit that step for existing installations.
 
 ```powershell
+.\ReverseProxy.exe init --data C:\HyProxyTest --address 127.0.0.1 --http-port 8080 --https-port 8443 --admin-port 9901
 $env:HYPROXY_SYNC_ROLE = 'follower'
 $env:HYPROXY_SYNC_DIRECTORY = '\\fileserver\HyProxy\production'
 .\ReverseProxy.exe --data C:\HyProxyTest
@@ -35,5 +36,9 @@ Followers reject dashboard edits, imports and restores. To change a follower's l
 ## Timing and recovery
 
 The publisher and followers check about every two seconds. Changes are eventually visible across the group. Check each follower's status after a change. If a file is unavailable or invalid, a follower continues with its last valid settings and retries. A stopped publisher leaves the latest file available. Successful reads alone do not prove that the publisher is running.
+
+If the publisher's local `config.json` is missing or invalid at startup, it uses `config.last-good.json` when available and suspends publication. With no usable copy it starts with empty settings and still leaves the shared file alone. Verify the intended settings before saving them from the admin page, restoring a backup or repairing `config.json`. Publication resumes after validation. Repeated JSON properties and site prefixes with semicolons or segments ending in dots fail validation.
+
+A follower with a missing local file uses its own safety copy to recover the last working sites and listener settings. The next successful synchronization rebuilds its cache. A follower with no valid local copy keeps shared sites offline. Restore a local backup with the correct listener settings and restart that machine.
 
 This setup requires a single trusted publisher and a consistent shared filesystem. It has no automatic leader election, cross-machine transaction, stale-publisher detection or shared rate-limit counters. Stop the old publisher before designating a replacement and confirm the new publisher has the intended settings. Its local configuration will replace the shared file.
