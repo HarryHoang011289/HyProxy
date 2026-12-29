@@ -4,6 +4,9 @@ import { ask, busy, lines, number, openEditor, readLines, select, toast } from '
 import { call } from './api.js';
 import { remember, save, state } from './state.js';
 import { changeSite, parseHeaders } from './site-edit.js';
+import { countryCodes, countryLabel, countryPicker, countrySettings, effectiveCountries, getCountries } from './countries.js';
+import { applyAccess } from './bulk-access.js';
+import { siteAccessPreview } from './site-access.js';
 
 const balancing = {
   roundRobin: 'Each server in turn',
@@ -19,29 +22,43 @@ const newSite = {
 
 export const title = 'Sites';
 
+function globalLists(config) {
+  return { ...countrySettings(config), countryGroups: config.countryGroups ?? [] };
+}
+
 export function open(page) {
   const list = h('div', { class: 'page' });
+  let preview;
+  const editSite = index => { preview = edit(index); };
+  const apply = h('button', { type: 'button', onclick: () => applyAccess(apply) }, 'Apply access settings');
   fill(page,
-    h('header', {}, h('h1', {}, title), h('button', { type: 'button', class: 'primary', onclick: () => edit() }, 'Add site')),
+    h('header', {}, h('h1', {}, title), h('div', { class: 'buttons' }, apply,
+      h('button', { type: 'button', class: 'primary', onclick: () => editSite() }, 'Add site'))),
     list);
   let activity = new Map();
 
-  const draw = drawWhenChanged(({ sites, listen }) => {
+  const draw = drawWhenChanged(({ sites, listen, globalCountries }) => {
     activity = new Map();
-    fill(list, sites.length === 0 && firstSteps(), sites.map((site, index) => describe(site, index, listen, activity)));
+    fill(list, sites.length === 0 && firstSteps(),
+      sites.map((site, index) => describe(site, listen, globalCountries, activity, () => editSite(index))));
   });
 
   return () => {
-    const live = new Map(state.live.sites.map(site => [site.name, site]));
+    apply.hidden = !state.config.sites.length || state.live.sync.role === 'follower';
+    if (preview && !preview.element.isConnected) preview = null;
+    preview?.checkVersion();
+    const liveSites = state.live.version === state.version ? state.live.sites : [];
+    const live = new Map(liveSites.map(site => [site.name, site]));
     draw({
       listen: state.config.listen,
+      globalCountries: globalLists(state.config),
       // The number of requests in progress changes all the time, so it is updated on its own below.
       sites: state.config.sites.map(site => {
         const { servers = [], certificates = [] } = live.get(site.name) ?? {};
         return { ...site, certificates, states: servers.map(({ active, ...rest }) => rest) };
       }),
     });
-    for (const site of state.live.sites) {
+    for (const site of liveSites) {
       for (const server of site.servers) {
         const place = activity.get(`${site.name} ${server.address}`);
         if (place !== undefined) {
@@ -62,7 +79,11 @@ export function firstSteps() {
       h('li', {}, 'In DNS, point the name of the site to this server.')));
 }
 
-function describe(site, index, listen, activity) {
+function describe(site, listen, globalCountries, activity, onEdit) {
+  const allowed = effectiveCountries(site, globalCountries);
+  const source = globalCountries.requireTrustedCountry
+    ? site.requireTrustedCountry ? 'Global and site lists' : 'Global list'
+    : 'Site list';
   const summary = [
     site.servers.length > 1 && balancing[site.loadBalancing],
     site.stickySessions && 'Visitors stay on the same server',
@@ -74,13 +95,24 @@ function describe(site, index, listen, activity) {
   return h('section', {},
     h('header', {}, h('h2', {}, site.name),
       h('div', { class: 'buttons' },
-        h('button', { type: 'button', onclick: () => edit(index), 'aria-label': `Edit ${site.name}` }, 'Edit'),
+        h('button', { type: 'button', onclick: onEdit, 'aria-label': `Edit ${site.name}` }, 'Edit'),
         h('button', { type: 'button', class: 'quiet', onclick: () => remove(site), 'aria-label': `Delete ${site.name}` }, 'Delete'))),
     h('dl', { class: 'facts' },
       h('dt', {}, site.hosts.length === 1 ? 'Address' : 'Addresses'),
       h('dd', {}, site.hosts.map(host => h('div', {}, host === '*' ? 'Any name' : host, site.path === '/' ? '' : site.path))),
       h('dt', {}, site.servers.length === 1 ? 'Server' : 'Servers'),
       h('dd', {}, h('ul', { class: 'servers' }, site.servers.map(server => describeServer(site, server, activity)))),
+      allowed !== null && [
+        h('dt', {}, 'Trusted countries'),
+        h('dd', {}, allowed.length > 0
+          ? h('div', { class: 'country-summary' }, allowed.map(countryLabel).sort().join(', '))
+          : h('div', { class: 'with-icon' }, icon('warning'), 'No country passes both checks. This site is inaccessible.'),
+        h('span', { class: 'hint' }, source),
+        globalCountries.requireTrustedCountry && globalCountries.trustedCountryGroups.length > 0 &&
+          h('span', { class: 'hint' }, 'Global groups · ', globalCountries.trustedCountryGroups.join(', ')),
+        site.requireTrustedCountry && site.trustedCountryGroups?.length > 0 &&
+          h('span', { class: 'hint' }, 'Site groups · ', site.trustedCountryGroups.join(', '))),
+      ],
       listen.httpsPort !== null && site.certificates.length > 0 && [
         h('dt', {}, 'Certificate'),
         h('dd', {}, site.certificates.map(certificate => describeCertificate(certificate, site))),
@@ -132,9 +164,12 @@ async function remove(site) {
 /** Opens the editor for the site at this position, or for a new one. */
 function edit(index) {
   const site = index === undefined ? newSite : structuredClone(state.config.sites[index]);
-  const isSame = remember(config => [config.sites, config.rules]);
+  const countries = countrySettings(site);
+  const globalCountries = globalLists(state.config);
+  const isSame = remember(config => [config.sites, config.rules, globalLists(config)]);
   let originals;
   let read;
+  let preview;
 
   openEditor(site.name === '' ? 'Add site' : `Edit ${site.name}`, form => {
     const name = h('input', { value: site.name, maxlength: 60, placeholder: 'Intranet' });
@@ -145,7 +180,10 @@ function edit(index) {
       path: healthPath.value,
       requireSuccess: strict.control.checked,
       requestHeaders: parseHeaders(requestHeaders.value),
-    }), rowCount => { together.hidden = rowCount < 2; });
+    }), rowCount => {
+      together.hidden = rowCount < 2;
+      preview.invalidate();
+    });
     originals = servers.originals;
     const policy = select(site.loadBalancing, balancing);
     const sticky = form.check('stickySessions', 'Keep each visitor on the same server', site.stickySessions, 'For sites that forget the sign-in or the shopping cart when a request reaches another server. Uses a cookie.');
@@ -166,6 +204,7 @@ function edit(index) {
 
     read = () => ({
       ...site,
+      ...countries,
       name: name.value,
       hosts: readLines(hosts),
       servers: servers.read(),
@@ -183,12 +222,14 @@ function edit(index) {
       healthCheck: { enabled: check.control.checked, path: healthPath.value, intervalSeconds: interval.valueAsNumber || 0, requireSuccess: strict.control.checked },
     });
 
-    return [
+    preview = siteAccessPreview(form, { index, read, originals, isSame, hosts, path });
+    const fields = [
       form.field('name', 'Name', name, 'For this page, the rules and the log.'),
       form.field('hosts', 'Host names', hosts, 'What visitors type into their browser, one name per line: intranet.example.com, *.example.com for all names below it, or * for any name.'),
       servers.element,
       together,
       redirect.field,
+      siteCountries(form, countries, globalCountries),
       h('details', { class: 'more' }, h('summary', {}, 'More settings'), h('div', { class: 'fields' },
         form.field('path', 'Path', path, 'With /app, only addresses that start with /app belong to this site. / means everything.'), strip.field,
         originalHost.field,
@@ -202,8 +243,9 @@ function edit(index) {
           form.field('healthCheck.intervalSeconds', 'Seconds between checks', interval)),
         strict.field)),
     ];
+    return [h('div', { class: 'fields', oninput: preview.invalidate }, fields), preview.element];
   }, async () => {
-    if (!isSame()) throw new Error('Sites or rules changed. Reopen this site before saving.');
+    if (!isSame()) throw new Error('Sites or access settings changed. Reopen this site before saving.');
     const edited = read();
     const original = originals();
     const apply = config => changeSite(config, index, edited, original);
@@ -213,6 +255,35 @@ function edit(index) {
     }
     await save(apply, isSame);
   }, () => `sites[${index ?? state.config.sites.length}].`);
+  return preview;
+}
+
+/** Opening the site editor does not need to load a list of every country. */
+function siteCountries(form, draft, globalCountries) {
+  const summary = h('summary');
+  const fields = h('div', { class: 'fields', oninput: describeSelection });
+  const section = h('details', { class: 'more', ontoggle: () => {
+    if (section.open && !fields.hasChildNodes()) load();
+  } }, summary, fields);
+
+  function describeSelection() {
+    const status = draft.requireTrustedCountry ? `${countryCodes(draft, globalCountries.countryGroups).length} selected` : globalCountries.requireTrustedCountry ? 'Global only' : 'Off';
+    fill(summary, 'Trusted countries', h('span', { class: 'quiet-text' }, ' · ', status));
+  }
+
+  async function load() {
+    fill(fields, h('p', { role: 'status' }, 'Loading countries…'));
+    try {
+      const catalogue = await getCountries();
+      if (fields.isConnected) fill(fields, countryPicker(form, draft, catalogue, { globalSettings: globalCountries }));
+    } catch (error) {
+      fill(fields, h('p', { role: 'alert' }, error.message),
+        h('div', { class: 'buttons' }, h('button', { type: 'button', onclick: load }, 'Try again')));
+    }
+  }
+
+  describeSelection();
+  return section;
 }
 
 /** The list of servers in the editor. */

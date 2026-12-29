@@ -13,7 +13,7 @@ namespace ReverseProxy.Traffic;
 /// </summary>
 public sealed class TrafficLog : IAsyncDisposable
 {
-    private const string Header = "time,utc_offset,client,method,scheme,host,path,status,result,site,server,bytes_received,bytes_sent,duration_ms,detail";
+    private const string Header = "time,utc_offset,client,method,scheme,host,path,status,result,site,server,bytes_received,bytes_sent,duration_ms,detail,country,denial_reason";
     private const int QueueLength = 50_000;
 
     private readonly AppPaths _paths;
@@ -110,13 +110,15 @@ public sealed class TrafficLog : IAsyncDisposable
         FieldFromVisitor(record.Host);
         FieldFromVisitor(record.Path);
         Field(record.Status == 0 ? "" : record.Status.ToString(CultureInfo.InvariantCulture));
-        Field(char.ToLowerInvariant(record.Result.ToString()[0]) + record.Result.ToString()[1..]);
+        Field(System.Text.Json.JsonNamingPolicy.CamelCase.ConvertName(record.Result.ToString()));
         Field(record.Site);
         Field(record.Server);
         Field(record.Received.ToString(CultureInfo.InvariantCulture));
         Field(record.Sent.ToString(CultureInfo.InvariantCulture));
         Field(record.Milliseconds.ToString("0.0", CultureInfo.InvariantCulture));
         Field(record.Detail);
+        Field(record.Country ?? "");
+        Field(record.DenialReason is { } reason ? System.Text.Json.JsonNamingPolicy.CamelCase.ConvertName(reason.ToString()) : "");
         return line.ToString();
 
         // Excel treats a cell that starts with one of these as a formula, which could run a command.
@@ -252,23 +254,40 @@ public sealed class TrafficLog : IAsyncDisposable
         for (var part = 1; ; part++)
         {
             var name = $"traffic-{day:yyyy-MM-dd}{(part == 1 ? "" : $"-{part}")}.csv";
-            var stream = new FileStream(Path.Combine(_paths.TrafficLogs, name), FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length >= _maxFileBytes)
+            var stream = new FileStream(Path.Combine(_paths.TrafficLogs, name), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            try
+            {
+                if (stream.Length >= _maxFileBytes || (stream.Length > 0 && !HasCurrentHeader(stream)))
+                {
+                    // Never append new columns under an old header. Start the next numbered file on upgrade.
+                    stream.Dispose();
+                    continue;
+                }
+
+                stream.Seek(0, SeekOrigin.End);
+                // The byte order mark tells Excel and Windows PowerShell that the file is UTF-8.
+                _file = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: stream.Length == 0), bufferSize: 64 * 1024);
+                if (stream.Length == 0)
+                {
+                    _file.WriteLine(Header);
+                }
+            }
+            catch
             {
                 stream.Dispose();
-                continue;
-            }
-
-            // The byte order mark tells Excel and Windows PowerShell that the file is UTF-8.
-            _file = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: stream.Length == 0), bufferSize: 64 * 1024);
-            if (stream.Length == 0)
-            {
-                _file.WriteLine(Header);
+                throw;
             }
 
             _fileDay = day;
             return;
         }
+    }
+
+    private static bool HasCurrentHeader(Stream stream)
+    {
+        using var reader = new StreamReader(stream, leaveOpen: true);
+        Span<char> header = stackalloc char[Header.Length];
+        return reader.ReadBlock(header) == header.Length && header.SequenceEqual(Header) && reader.Read() is '\r' or '\n';
     }
 
     private async Task CloseAsync()

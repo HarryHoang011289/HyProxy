@@ -15,6 +15,7 @@ public sealed partial class ConfigCheck
 {
     private const string PathCharacters = "-._~!$&'()+,;=:@/";
     private readonly List<ConfigProblem> _problems = [];
+    private readonly HashSet<string> _countryGroupNames = new(StringComparer.OrdinalIgnoreCase);
 
     private ConfigCheck()
     {
@@ -32,6 +33,8 @@ public sealed partial class ConfigCheck
     private ProxyConfig Check(ProxyConfig config)
     {
         var listen = CheckListen(config.Listen);
+        var groups = config.CountryGroups.Select((group, i) =>
+            CheckCountryGroup(group ?? new CountryGroupConfig(), $"countryGroups[{i}]")).ToList();
         var sites = config.Sites.Select((site, i) => CheckSite(site ?? new SiteConfig(), $"sites[{i}]", listen)).ToList();
         FindDuplicateSites(sites);
 
@@ -39,6 +42,9 @@ public sealed partial class ConfigCheck
         {
             Listen = listen,
             AllowedClients = CheckAddresses(config.AllowedClients, "allowedClients"),
+            CountryGroups = groups,
+            TrustedCountries = CheckCountries(config.TrustedCountries, config.RequireTrustedCountry && config.TrustedCountryGroups.Count == 0, "trustedCountries"),
+            TrustedCountryGroups = CheckCountryGroupNames(config.TrustedCountryGroups, "trustedCountryGroups"),
             Sites = sites,
             Rules = [.. config.Rules.Select((rule, i) => CheckRule(rule ?? new RuleConfig(), $"rules[{i}]", sites))],
             Log = CheckLog(config.Log),
@@ -106,6 +112,65 @@ public sealed partial class ConfigCheck
                 Problem($"{field}[{i}]", error);
                 tidy.Add(entries[i] ?? "");
             }
+        }
+
+        return [.. tidy.Distinct()];
+    }
+
+    private CountryGroupConfig CheckCountryGroup(CountryGroupConfig group, string field)
+    {
+        var name = group.Name.Trim();
+        if (name.Length is 0 or > 60)
+        {
+            Problem($"{field}.name", "Give the country group a name of up to 60 characters.");
+        }
+        else if (!_countryGroupNames.Add(name))
+        {
+            Problem($"{field}.name", $"Another country group is already called \"{name}\".");
+        }
+
+        return group with { Name = name, Countries = CheckCountries(group.Countries, true, $"{field}.countries") };
+    }
+
+    private IReadOnlyList<string> CheckCountryGroupNames(IReadOnlyList<string> entries, string field)
+    {
+        var tidy = new List<string>();
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var name = entries[i]?.Trim() ?? "";
+            if (!_countryGroupNames.TryGetValue(name, out var actual))
+            {
+                Problem($"{field}[{i}]", $"The country group \"{name}\" does not exist.");
+            }
+
+            tidy.Add(actual ?? name);
+        }
+
+        return [.. tidy.Distinct()];
+    }
+
+    private IReadOnlyList<string> CheckCountries(IReadOnlyList<string> entries, bool required, string field)
+    {
+        if (entries.Count == 0)
+        {
+            if (required)
+            {
+                Problem(field, "Select at least one trusted country.");
+            }
+
+            return [];
+        }
+
+        var tidy = new List<string>();
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var code = entries[i]?.Trim() ?? "";
+            if (!CountryDatabase.IsSupported(code))
+            {
+                Problem($"{field}[{i}]", "Choose a supported two-letter country code, such as US or GB.");
+            }
+
+            tidy.Add(code.ToUpperInvariant());
         }
 
         return [.. tidy.Distinct()];

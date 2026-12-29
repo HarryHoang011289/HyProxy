@@ -76,10 +76,39 @@ public sealed class TrafficLogTests : IDisposable
         Assert.Equal(["traffic-2026-03-10.csv", "traffic-2026-03-11.csv"], Files());
         Assert.Equal(
         [
-            "time,utc_offset,client,method,scheme,host,path,status,result,site,server,bytes_received,bytes_sent,duration_ms,detail",
-            "2026-03-10 12:00:00.000,+00:00,10.0.0.5,GET,https,intranet.example.com,/a,200,forwarded,Intranet,http://10.0.0.11,12,3456,7.9,",
+            "time,utc_offset,client,method,scheme,host,path,status,result,site,server,bytes_received,bytes_sent,duration_ms,detail,country,denial_reason",
+            "2026-03-10 12:00:00.000,+00:00,10.0.0.5,GET,https,intranet.example.com,/a,200,forwarded,Intranet,http://10.0.0.11,12,3456,7.9,,,",
         ], File.ReadAllLines(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-10.csv")));
         Assert.Equal(3, File.ReadAllLines(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-11.csv")).Length);
+    }
+
+    [Fact]
+    public async Task Existing_logs_keep_their_header_and_rows_when_country_columns_are_added()
+    {
+        const string old = "time,utc_offset,client,method,scheme,host,path,status,result,site,server,bytes_received,bytes_sent,duration_ms,detail";
+        var path = FileWith("traffic-2026-03-10.csv", _time.Now.UtcDateTime);
+        var original = old + "\r\n2026-03-10 11:59:00.000,+00:00,10.0.0.5,GET,https,example.com,/,403,blocked,Site,,0,0,1.0,Private\r\n";
+        await File.WriteAllTextAsync(path, original, TestContext.Current.CancellationToken);
+        await using (var log = Open())
+        {
+            log.Add(Record() with
+            {
+                Client = "1.0.0.1", Country = "AU", Result = TrafficResult.Blocked, Status = 403, Server = "",
+                Detail = "Country AU is outside the trusted list.", DenialReason = TrafficDenial.SiteCountry,
+            });
+        }
+
+        await using (var log = Open())
+        {
+            log.Add(Record() with { Result = TrafficResult.Blocked, Status = 429, DenialReason = TrafficDenial.RateLimit });
+        }
+
+        Assert.Equal(original, File.ReadAllText(path));
+        var rows = File.ReadAllLines(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-10-2.csv"));
+        Assert.Equal(3, rows.Length);
+        Assert.Equal(old + ",country,denial_reason", rows[0]);
+        Assert.EndsWith(",Country AU is outside the trusted list.,AU,siteCountry", rows[1]);
+        Assert.EndsWith(",,,rateLimit", rows[2]);
     }
 
     [Fact]

@@ -83,6 +83,42 @@ export function changeSite(config, index, edited, originalAddresses = []) {
   return affected;
 }
 
+// Add targets to existing rules in place in the evaluation order. Check every
+// destination first so a failed copy cannot leave a partially changed draft.
+export function copySiteRules(config, sourceName, targetNames) {
+  const findSite = name => {
+    const site = config.sites.find(item => key(item.name) === key(name));
+    if (!site) throw new Error('A selected site has changed. Reopen the access editor.');
+    return site;
+  };
+  const source = findSite(sourceName);
+  const targets = [...new Set(targetNames.map(findSite))];
+  const updates = new Map();
+  const changes = [];
+  for (const rule of config.rules) {
+    const names = new Set(rule.sites.map(key));
+    if (!names.has(key(source.name))) continue;
+    const added = targets.filter(site => !names.has(key(site.name)));
+    if (!added.length) continue;
+    if (rule.servers.length) {
+      const addresses = new Set(rule.servers.map(serverKey));
+      const matches = site => site.servers.filter(server => addresses.has(serverKey(server.address)))
+        .map(server => JSON.stringify([serverKey(server.address), server.enabled !== false])).sort();
+      const expected = matches(source);
+      for (const target of added) {
+        if (!coverage(rule, [source]).size || JSON.stringify(matches(target)) !== JSON.stringify(expected)) {
+          throw new Error(`Cannot copy “${rule.name}” to ${target.name}. Its server restrictions must match the same servers and include an enabled server on both sites.`);
+        }
+      }
+    }
+    const additions = added.map(site => site.name);
+    updates.set(rule, [...rule.sites, ...additions]);
+    changes.push(`Extend ${rule.action} rule “${rule.name}”${rule.enabled === false ? ' (off)' : ''} to ${additions.join(', ')}`);
+  }
+  for (const [rule, sites] of updates) rule.sites = sites;
+  return changes;
+}
+
 export function parseHeaders(text) {
   const headers = Object.create(null);
   const used = new Set();

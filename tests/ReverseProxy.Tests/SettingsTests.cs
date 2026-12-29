@@ -14,7 +14,14 @@ public class SettingsTests
             """u8, out var config, out _));
         var (tidy, problems) = ConfigCheck.Run(config);
         Assert.Empty(problems);
+        Assert.False(tidy.RequireTrustedCountry);
+        Assert.Empty(tidy.TrustedCountries);
+        Assert.Empty(tidy.CountryGroups);
+        Assert.Empty(tidy.TrustedCountryGroups);
         var site = Assert.Single(tidy.Sites);
+        Assert.False(site.RequireTrustedCountry);
+        Assert.Empty(site.TrustedCountries);
+        Assert.Empty(site.TrustedCountryGroups);
         Assert.Equal(0, site.RequestsPerMinute);
         Assert.Empty(site.RequestHeaders);
         Assert.Empty(site.ResponseHeaders);

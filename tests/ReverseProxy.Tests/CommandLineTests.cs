@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using ReverseProxy.Admin;
 using ReverseProxy.Config;
@@ -26,6 +27,56 @@ public sealed class CommandLineTests : IDisposable
         var error = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync(TestContext.Current.CancellationToken);
         return (process.ExitCode, await output, await error);
+    }
+
+    [Fact]
+    public async Task Country_database_updates_verify_before_replacement_and_can_be_reset()
+    {
+        var original = await RunAsync("country-db");
+        Assert.Equal(0, original.Code);
+        var metadata = JsonNode.Parse(original.Output)!;
+        Assert.Equal("Bundled", (string?)metadata["source"]);
+        var sha = metadata["sha256"]!.GetValue<string>();
+        var path = Path.Combine(_folder.Path, "candidate data.mmdb");
+        var command = $"country-db --file \"{path}\"";
+        Assert.Equal(2, (await RunAsync(command)).Code);
+        Assert.Equal(2, (await RunAsync(command + " --sha256 not-hex")).Code);
+        using (var bundled = typeof(ConfigStore).Assembly.GetManifestResourceStream("user-country.mmdb")!)
+        using (var destination = File.Create(path))
+        {
+            await bundled.CopyToAsync(destination, TestContext.Current.CancellationToken);
+        }
+
+        var success = await RunAsync(command + " --sha256 " + sha.ToUpperInvariant());
+        Assert.True(success.Code == 0, success.Error);
+        Assert.Contains("Restart", success.Output);
+        var installed = await RunAsync("country-db");
+        Assert.Equal(0, installed.Code);
+        Assert.Contains("Local update", installed.Output);
+        Assert.Contains(sha, installed.Output);
+        Assert.False(File.Exists(_folder.Paths.Config));
+        var invalid = "invalid MMDB"u8.ToArray();
+        File.WriteAllBytes(path, invalid);
+        var mismatch = await RunAsync(command + " --sha256 " + sha);
+        Assert.Equal(1, mismatch.Code);
+        Assert.Contains("does not match", mismatch.Error);
+        var malformed = await RunAsync(command + " --sha256 " + Convert.ToHexString(SHA256.HashData(invalid)));
+        Assert.Equal(1, malformed.Code);
+        Assert.Contains("Cannot use", malformed.Error);
+        Assert.Equal(installed.Output, (await RunAsync("country-db")).Output);
+
+        var package = Path.Combine(_folder.Path, "country-db.bin");
+        using (var stream = File.OpenWrite(package))
+        {
+            stream.WriteByte(0);
+            stream.SetLength(64);
+        }
+
+        var corrupted = await RunAsync("country-db");
+        Assert.Equal(1, corrupted.Code);
+        Assert.Contains("could not be verified", corrupted.Output);
+        Assert.Equal(0, (await RunAsync("country-db-reset")).Code);
+        Assert.Equal(original.Output, (await RunAsync("country-db")).Output);
     }
 
     [Fact]

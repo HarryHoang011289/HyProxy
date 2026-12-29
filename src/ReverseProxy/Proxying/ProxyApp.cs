@@ -37,7 +37,8 @@ internal sealed class ProxyApp : IAsyncDisposable
     private readonly ConfigStore _store;
 
     public ProxyApp(Port http, Port https, ConfigStore store, CertificateCatalog certificates, TrafficMonitor monitor,
-        TrafficLog trafficLog, RefusedClients refused, TimeProvider time, ILoggerFactory loggerFactory)
+        TrafficLog trafficLog, RefusedClients refused, TimeProvider time, ILoggerFactory loggerFactory,
+        Action<SocketsHttpHandler>? configureTransport = null)
     {
         _store = store;
         var active = store.Current.Active;
@@ -62,7 +63,12 @@ internal sealed class ProxyApp : IAsyncDisposable
         services.AddSingleton<MatcherPolicy, SiteHostPolicy>();
         services.AddSingleton<IProxyConfigProvider>(_routes);
         services.Configure<KeyManagementOptions>(options => options.XmlRepository = new KeysInMemory());
-        services.AddReverseProxy().ConfigureHttpClient((_, handler) => ConfigureClient(handler)).AddTransforms(ForwardingTransforms.Apply);
+        services.AddReverseProxy().ConfigureHttpClient((_, handler) =>
+        {
+            ConfigureClient(handler);
+            // Integration hosts can supply isolated name resolution and a process-local test trust store.
+            configureTransport?.Invoke(handler);
+        }).AddTransforms(ForwardingTransforms.Apply);
 
         var admission = new ConnectionAdmission(store, monitor, trafficLog, refused, time);
         var tls = new CertificateSelection(store, certificates);

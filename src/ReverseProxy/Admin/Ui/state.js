@@ -14,9 +14,11 @@ export const state = {
 };
 
 let whenSaved = () => {};
+let confirmAccess = async () => false;
 
-export function onSaved(action) {
+export function onSaved(action, confirm = async () => false) {
   whenSaved = action;
+  confirmAccess = confirm;
 }
 
 async function readLive(path) {
@@ -100,6 +102,18 @@ export async function save(change, isSame = () => true) {
     try {
       saved = await configRequest('PUT', '/api/config', { config, basedOn });
     } catch (error) {
+      if (error.status === 422 && error.review?.reviewedVersion && !session.aborted) {
+        if (state.version !== basedOn) throw new ApiError(409, { message: 'Settings changed. Reopen the editor before saving.' });
+        if (!await confirmAccess(error.review)) throw new Error('No changes were saved.');
+        if (session.aborted || state.version !== basedOn || !isSame()) {
+          throw new ApiError(409, { message: 'Settings changed during review. Reopen the editor before saving.' });
+        }
+        // Never replay a confirmation against a different version or a new draft.
+        const confirmed = await configRequest('PUT', '/api/config', {
+          config, basedOn, reviewedVersion: error.review.reviewedVersion,
+        });
+        return applySaved(session, basedOn, confirmed);
+      }
       if (error.status !== 409 || !firstTry || session.aborted) {
         throw error;
       }

@@ -1,6 +1,6 @@
 // The frame around all pages: signing in, the menu, notices, and asking the proxy for news every two seconds.
 import { h, fill, icon, drawWhenChanged } from './dom.js';
-import { busy, Form } from './form.js';
+import { ask as confirmChange, busy, Form } from './form.js';
 import { ApiError, call, isSignedIn, noteActivity, onSignedOut, sessionSignal, useKey } from './api.js';
 import { forget, onSaved, refresh, state } from './state.js';
 import * as access from './access.js';
@@ -178,7 +178,13 @@ async function showSignIn(message) {
 }
 
 onSignedOut(() => showSignIn('You have been signed out. This happens after an hour without use, after 12 hours in any case, and when the service restarts.'));
-onSaved(poll);
+onSaved(() => {
+  // A status poll can fail or be delayed. Use the settings returned by the write immediately.
+  if (currentPage() === 'access' || currentPage() === 'sites') updatePage();
+  poll();
+}, review => confirmChange('Make sites inaccessible?',
+  `No country will pass both trusted lists for ${review.unavailable.join(', ')}. All visitors to these sites will be denied access.`,
+  'Save anyway'));
 window.addEventListener('hashchange', showPage);
 for (const event of ['pointerdown', 'keydown', 'input', 'wheel']) {
   document.addEventListener(event, noteActivity, { capture: true, passive: true });

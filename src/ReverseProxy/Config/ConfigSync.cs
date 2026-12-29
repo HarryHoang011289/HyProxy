@@ -1,8 +1,14 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using ReverseProxy.Access;
 
 namespace ReverseProxy.Config;
 
-public sealed record ConfigSyncStatus(string Role, string? Problem);
+public sealed record ConfigSyncStatus(string Role, string? Problem)
+{
+    public bool CountryDatabaseVerified { get; init; }
+}
 
 /// <summary>The publisher sends only validated proxy settings. Each follower keeps its own listener addresses.</summary>
 internal sealed class ConfigSync : IDisposable
@@ -43,6 +49,13 @@ internal sealed class ConfigSync : IDisposable
         }
 
         var path = Path.Combine(_directory, "hyproxy.settings.json");
+        var manifest = Path.Combine(_directory, "hyproxy.country.json");
+        if (CountryDatabase.Version.Sha256 is not { } database)
+        {
+            Report("Synchronization paused. Repair the local country database and restart HyProxy.");
+            return;
+        }
+
         try
         {
             if (IsFollower)
@@ -54,9 +67,16 @@ internal sealed class ConfigSync : IDisposable
                 }
 
                 var bytes = File.ReadAllBytes(path);
+                var problem = CompareDatabase(manifest, bytes, database, store.Current.Config, out var verified);
+                if (problem is not null)
+                {
+                    Report(problem);
+                    return;
+                }
+
                 if (!stopping.IsCancellationRequested)
                 {
-                    Report(store.ApplyShared(bytes) ? null : "The shared settings are invalid for this machine. Keeping the last valid settings.");
+                    Report(store.ApplyShared(bytes) ? null : "The shared settings are invalid for this machine. Keeping the last valid settings.", verified);
                 }
             }
             else if (store.FileError is not null)
@@ -68,14 +88,10 @@ internal sealed class ConfigSync : IDisposable
                 // A lease held for this process's lifetime prevents competing publishers on a file share.
                 _lease ??= new FileStream(Path.Combine(_directory, "hyproxy.publisher.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 var content = store.Export();
-                if (!File.Exists(path) || !File.ReadAllBytes(path).AsSpan().SequenceEqual(content))
-                {
-                    if (!stopping.IsCancellationRequested)
-                    {
-                        ConfigFile.WriteSafely(path, content);
-                    }
-                }
-
+                // Bind the fingerprint to this exact export. A reader between the two
+                // atomic replacements keeps its last valid snapshot and retries.
+                Publish(manifest, CountryManifest(content, database), stopping);
+                Publish(path, content, stopping);
                 Report(null);
             }
         }
@@ -89,14 +105,65 @@ internal sealed class ConfigSync : IDisposable
         }
     }
 
-    private void Report(string? problem)
+    private static void Publish(string path, byte[] content, CancellationToken stopping)
     {
-        if (_status.Problem == problem)
+        if ((!File.Exists(path) || !File.ReadAllBytes(path).AsSpan().SequenceEqual(content)) && !stopping.IsCancellationRequested)
+        {
+            ConfigFile.WriteSafely(path, content);
+        }
+    }
+
+    private sealed record Manifest(string SettingsSha256, string DatabaseSha256);
+
+    internal static byte[] CountryManifest(byte[] settings, string database) =>
+        JsonSerializer.SerializeToUtf8Bytes(new Manifest(Convert.ToHexStringLower(SHA256.HashData(settings)), database), ConfigJson.Options);
+
+    private static string? CompareDatabase(string path, byte[] settings, string database, ProxyConfig current, out bool verified)
+    {
+        verified = false;
+        try
+        {
+            var published = JsonSerializer.Deserialize<Manifest>(File.ReadAllBytes(path), ConfigJson.Options);
+            if (published?.SettingsSha256 != Convert.ToHexStringLower(SHA256.HashData(settings)))
+            {
+                return "The settings and country database manifest are from different updates. Keeping the last valid settings and retrying.";
+            }
+
+            if (published.DatabaseSha256 != database)
+            {
+                return "Country databases differ. Install the same verified database as the publisher and restart HyProxy. Keeping the last valid settings.";
+            }
+
+            verified = true;
+            return null;
+        }
+        catch (FileNotFoundException)
+        {
+            // Unfiltered legacy exports cannot turn off a follower's existing checks.
+            static bool Ungated(ProxyConfig config) => !config.RequireTrustedCountry &&
+                config.Sites.All(site => site is { RequireTrustedCountry: false });
+            if (Ungated(current) && ConfigJson.TryRead(settings, out var legacy, out _) && Ungated(legacy))
+            {
+                return null;
+            }
+
+            return "The publisher's country database manifest is missing. Keeping the last valid settings. Upgrade the publisher first.";
+        }
+        catch (JsonException)
+        {
+            return "Invalid country database manifest. Keeping the last valid settings and retrying.";
+        }
+    }
+
+    private void Report(string? problem, bool verified = false)
+    {
+        verified &= problem is null;
+        if (_status.Problem == problem && _status.CountryDatabaseVerified == verified)
         {
             return;
         }
 
-        _status = _status with { Problem = problem };
+        _status = _status with { Problem = problem, CountryDatabaseVerified = verified };
         if (problem is not null)
         {
             _log.LogWarning("Settings synchronization: {Problem}", problem);

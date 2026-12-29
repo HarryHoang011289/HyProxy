@@ -1,0 +1,181 @@
+using System.Text.Json;
+
+namespace ReverseProxy.Config;
+
+/// <summary>Bind an admin confirmation to the validated candidate as well as the active version.</summary>
+internal sealed record ChangeReview(bool Preview, string? ReviewedVersion, bool Replacement)
+{
+    public bool NeedsConfirmation(ProxyConfig before, ProxyConfig after) =>
+        Replacement ? Describe(before, after).Any() : NewlyUnavailable(before, after).Any();
+
+    public static IEnumerable<string> NewlyUnavailable(ProxyConfig before, ProxyConfig after)
+    {
+        if (!after.RequireTrustedCountry)
+        {
+            yield break;
+        }
+
+        var oldLists = new CountrySelections(before);
+        var newLists = new CountrySelections(after);
+        var previous = before.Sites.Where(site => oldLists.Effective(site) is { Count: 0 }).Select(site => site.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var site in after.Sites)
+        {
+            if (!previous.Contains(site.Name) && newLists.Effective(site) is { Count: 0 })
+            {
+                yield return site.Name;
+            }
+        }
+    }
+
+    private static string Codes(IEnumerable<string> codes) => string.Join(", ", codes.Order(StringComparer.Ordinal));
+
+    public static IEnumerable<AccessChange> DescribeGroups(ProxyConfig before, ProxyConfig after)
+    {
+        var oldGroups = before.CountryGroups.ToDictionary(group => group.Name, StringComparer.Ordinal);
+        foreach (var group in after.CountryGroups)
+        {
+            oldGroups.Remove(group.Name, out var previous);
+            var oldCodes = previous is null ? "Group absent" : Codes(previous.Countries);
+            var newCodes = Codes(group.Countries);
+            if (oldCodes != newCodes)
+            {
+                yield return new($"Country group · {group.Name}", oldCodes, newCodes);
+            }
+        }
+
+        foreach (var group in oldGroups.Values)
+        {
+            yield return new($"Country group · {group.Name}", Codes(group.Countries), "Group absent");
+        }
+    }
+
+    // A group edit can affect multiple websites even if none of their individual references changed.
+    public static IEnumerable<AccessChange> DescribeCountries(ProxyConfig before, ProxyConfig after)
+    {
+        static string Selection(IReadOnlyList<string> direct, IReadOnlyList<string> names, IReadOnlySet<string>? expanded)
+        {
+            var text = Codes(direct);
+            if (names.Count > 0)
+            {
+                var groups = names.Order(StringComparer.Ordinal).Select(name => JsonSerializer.Serialize(name, ConfigJson.Options));
+                text = $"Groups {string.Join(", ", groups)}" + (text.Length > 0 ? $" · Direct {text}" : "");
+                if (expanded is not null)
+                {
+                    text += $" · Combined {Codes(expanded)}";
+                }
+            }
+
+            return expanded is not null ? text : text.Length == 0 ? "Off" : $"Off · Saved selection {text}";
+        }
+
+        foreach (var change in DescribeGroups(before, after))
+        {
+            yield return change;
+        }
+
+        var oldLists = new CountrySelections(before);
+        var newLists = new CountrySelections(after);
+        var global = Selection(before.TrustedCountries, before.TrustedCountryGroups, oldLists.Global);
+        var nextGlobal = Selection(after.TrustedCountries, after.TrustedCountryGroups, newLists.Global);
+        if (global != nextGlobal)
+        {
+            yield return new("Global trusted countries", global, nextGlobal);
+        }
+
+        static string SiteSelection(SiteConfig site, CountrySelections lists) =>
+            Selection(site.TrustedCountries, site.TrustedCountryGroups, lists.ForSite(site));
+
+        var oldSites = before.Sites.ToDictionary(site => site.Name, StringComparer.OrdinalIgnoreCase);
+        foreach (var site in after.Sites)
+        {
+            oldSites.Remove(site.Name, out var previous);
+            var old = previous is null ? "Site absent" : SiteSelection(previous, oldLists);
+            var current = SiteSelection(site, newLists);
+            if (old != current && (previous is not null || current != "Off"))
+            {
+                yield return new($"{site.Name} · Trusted countries", old, current);
+            }
+        }
+
+        foreach (var site in oldSites.Values)
+        {
+            var old = SiteSelection(site, oldLists);
+            if (old != "Off")
+            {
+                yield return new($"{site.Name} · Trusted countries", old, "Site absent");
+            }
+        }
+    }
+
+    // Summarize access only. Never put headers, credentials or the full backup into a preview.
+    public static IEnumerable<AccessChange> Describe(ProxyConfig before, ProxyConfig after)
+    {
+        static string List(IEnumerable<string> entries) => string.Join(", ", entries);
+        static string Route(SiteConfig site) => List(site.Hosts.Select(host => host + site.Path));
+        static string Servers(SiteConfig site) => List(site.Servers.Where(server => server.Enabled).Select(server => server.Address));
+
+        static string Rule(RuleConfig rule)
+        {
+            var conditions = new List<string>();
+            Add("Clients", rule.Clients);
+            Add("Sites", rule.Sites);
+            Add("Paths", rule.Paths);
+            Add("Servers", rule.Servers);
+            var action = rule.Enabled ? rule.Action.ToString() : $"{rule.Action} (off)";
+            return $"{rule.Name} · {action} · {(conditions.Count == 0 ? "All requests" : string.Join(" · ", conditions))}";
+
+            void Add(string label, IReadOnlyList<string> entries)
+            {
+                if (entries.Count > 0)
+                {
+                    conditions.Add($"{label} {List(entries)}");
+                }
+            }
+        }
+
+        if (!before.AllowedClients.SequenceEqual(after.AllowedClients))
+        {
+            yield return new("Allowed IP addresses", List(before.AllowedClients), List(after.AllowedClients));
+        }
+
+        foreach (var change in DescribeCountries(before, after))
+        {
+            yield return change;
+        }
+
+        var oldSites = before.Sites.ToDictionary(site => site.Name, StringComparer.OrdinalIgnoreCase);
+        foreach (var site in after.Sites)
+        {
+            oldSites.Remove(site.Name, out var previous);
+            if (previous is null || !previous.Hosts.SequenceEqual(site.Hosts) || previous.Path != site.Path)
+            {
+                yield return new($"{site.Name} · Addresses", previous is null ? "Site absent" : Route(previous), Route(site));
+            }
+
+            var oldServers = previous is null ? "Site absent" : Servers(previous);
+            var newServers = Servers(site);
+            if (oldServers != newServers)
+            {
+                yield return new($"{site.Name} · Enabled servers", oldServers, newServers);
+            }
+        }
+
+        foreach (var site in oldSites.Values)
+        {
+            yield return new($"{site.Name} · Site removed", Route(site), "Site absent");
+        }
+
+        for (var i = 0; i < Math.Max(before.Rules.Count, after.Rules.Count); i++)
+        {
+            var oldRule = i < before.Rules.Count ? Rule(before.Rules[i]) : "No rule";
+            var newRule = i < after.Rules.Count ? Rule(after.Rules[i]) : "No rule";
+            if (oldRule != newRule)
+            {
+                yield return new($"Access rule {i + 1}", oldRule, newRule);
+            }
+        }
+    }
+}
+
+internal sealed record AccessChange(string Name, string Before, string After);

@@ -13,6 +13,7 @@ internal sealed class StatusApi(ProxyServer server, TimeProvider time)
     {
         var snapshot = server.Store.Current;
         var now = time.GetUtcNow();
+        var metrics = server.Monitor.Metrics();
         return new
         {
             Now = now,
@@ -20,8 +21,8 @@ internal sealed class StatusApi(ProxyServer server, TimeProvider time)
             server.Monitor.InProgress,
             snapshot.Version,
             Sync = server.Store.SyncStatus,
-            Metrics = server.Monitor.Metrics(),
-            History = server.Monitor.History(),
+            Metrics = new { Live = new { metrics.Live.Countries }, metrics.Hour, metrics.Day },
+            History = metrics.Live.Counts,
             Requests = server.Monitor.After(after, MaxRequests),
             Refused = server.Refused.Latest(snapshot.Active.AllowedClients.Contains, 8),
             Ports = server.Ports.Select(port => new { port.Name, Wanted = port.Wanted?.Port, Open = port.Open?.Port, port.Problem, port.Warning }),

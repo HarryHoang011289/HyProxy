@@ -71,5 +71,11 @@ function history({ items, problem }) {
       h('tbody', {}, items.map(item => h('tr', {},
         h('td', {}, formatTime(new Date(item.time))),
         h('td', { class: 'wrap' }, item.name),
-        h('td', { class: 'wrap' }, item.action)))))));
+        h('td', { class: 'wrap' }, item.action,
+          item.countryChanges?.length && h('details', {},
+            h('summary', {}, 'Country changes'),
+            item.countryChanges.map(change => h('div', { class: 'stack' },
+              h('strong', {}, change.name),
+              h('div', { class: 'quiet-text' }, 'Before · ', change.before || 'None'),
+              h('div', {}, 'After · ', change.after || 'None')))))))))));
 }

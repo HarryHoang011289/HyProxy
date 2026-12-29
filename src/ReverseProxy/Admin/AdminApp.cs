@@ -68,11 +68,10 @@ internal sealed class AdminApp : IAsyncDisposable
             }
 
             await next(context);
-            accounts.RecordSettingsChange(context);
         });
         _app.UseRouting();
         accounts.Map(_app);
-        new AdminApi(server, time).Map(_app);
+        new AdminApi(server, time, accounts).Map(_app);
         foreach (var (path, file) in LoadFiles())
         {
             _app.MapGet(path, (HttpContext context) => file.SendAsync(context));
@@ -100,6 +99,7 @@ internal sealed class AdminApp : IAsyncDisposable
                 ".html" => "text/html; charset=utf-8",
                 ".js" => "text/javascript; charset=utf-8",
                 ".css" => "text/css; charset=utf-8",
+                ".txt" => "text/plain; charset=utf-8",
                 ".svg" => "image/svg+xml",
                 _ => "application/octet-stream",
             });

@@ -1,6 +1,6 @@
 // Ports, the traffic log and the password of this page.
 import { h, fill, icon, drawWhenChanged } from './dom.js';
-import { busy, Form, number, toast } from './form.js';
+import { busy, Form, number, saving, toast } from './form.js';
 import { call, currentName, useKey } from './api.js';
 import { remember, save, state } from './state.js';
 import { configHistory } from './history.js';
@@ -10,7 +10,7 @@ export const title = 'Settings';
 export function open(page) {
   const ports = h('div', { class: 'stack' });
   const sync = h('p', { role: 'status' });
-  fill(page, h('header', {}, h('h1', {}, title)), portForm(ports), logForm(), passwordForm(), about(), configHistory(sync));
+  fill(page, h('header', {}, h('h1', {}, title)), portForm(ports), logForm(), passwordForm(), countryDatabase(), about(), configHistory(sync));
 
   const drawPorts = drawWhenChanged(items => fill(ports, items.map(port => h('div', { class: 'answer' },
     icon(port.problem !== null ? 'error' : port.warning !== null || port.wanted !== port.open ? 'warning' : port.open === null ? 'off' : 'ok'),
@@ -18,14 +18,18 @@ export function open(page) {
       port.problem && `. ${port.problem} The proxy keeps trying.`, port.warning && `. ${port.warning}`)))));
   return () => {
     drawPorts(state.live.ports);
-    const { role, problem } = state.live.sync;
+    const { role, problem, countryDatabaseVerified } = state.live.sync;
     const labels = {
       standalone: 'This server manages its own settings.',
       publisher: 'Publisher. Other servers use these settings with their own listeners.',
       follower: 'Read-only follower. Change shared settings on the publisher.',
     };
-    sync.textContent = [labels[role], problem].filter(Boolean).join(' ');
-    sync.className = problem ? 'problem' : 'quiet-text';
+    const follower = role === 'follower' && !problem;
+    const check = follower && (countryDatabaseVerified
+      ? 'Country database matches the publisher.'
+      : 'No database fingerprint from the publisher. Only settings without country checks can sync.');
+    sync.textContent = [labels[role], problem, check].filter(Boolean).join(' ');
+    sync.className = problem || (follower && !countryDatabaseVerified) ? 'problem' : 'quiet-text';
   };
 }
 
@@ -40,7 +44,7 @@ function section(part, heading, build, read) {
       event.preventDefault();
       form.clear();
       const edited = read();
-      busy(button, () => save(config => { config[part] = edited; }, isSame)).then(() => {
+      saving(button, () => save(config => { config[part] = edited; }, isSame)).then(() => {
         isSame = remember(config => config[part]);
         toast(part === 'listen' ? 'Saved. Check the active ports above.' : 'Saved. The change is already in effect.');
       }, error => form.showError(error));
@@ -119,6 +123,19 @@ function passwordForm() {
       form.field('new', 'New password', wanted, 'At least 12 characters'),
       form.field('repeated', 'New password again', repeated)),
     h('div', { class: 'buttons' }, button), form.general));
+}
+
+function countryDatabase() {
+  const status = h('div', { class: 'stack wrap', role: 'status' }, 'Checking the active database…');
+  call('GET', '/api/countries').then(({ version }) => {
+    if (version.problem) throw new Error(version.problem);
+    const age = version.ageDays === 0 ? 'today' : version.ageDays === 1 ? '1 day ago' : `${version.ageDays} days ago`;
+    fill(status, h('p', {}, h('strong', {}, version.source), ' · Built ', version.updated, ' · ', age),
+      h('p', { class: 'quiet-text' }, 'SHA-256 · ', h('code', {}, version.sha256)));
+  }).catch(error => fill(status, h('p', { class: 'problem' }, error.message)));
+  return h('section', {}, h('h2', {}, 'Country database'), status,
+    h('p', { class: 'quiet-text' }, 'Install a verified local update with ', h('code', {}, 'ReverseProxy.exe country-db --file <mmdb> --sha256 <digest>'),
+      '. Restart HyProxy to activate it. Use the same file on all synchronized proxies.'));
 }
 
 function about() {

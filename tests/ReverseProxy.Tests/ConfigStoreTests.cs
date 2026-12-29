@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using ReverseProxy.Access;
 using ReverseProxy.Config;
 using ReverseProxy.Hosting;
 
@@ -126,6 +127,103 @@ public sealed class ConfigStoreTests : IDisposable
         store.LookForChanges();
         Assert.Equal(["10.0.0.0/8"], store.Current.Config.AllowedClients);
         Assert.Equal(1, announced);
+    }
+
+    [Fact]
+    public void Invalid_country_edits_preserve_the_last_working_trusted_list()
+    {
+        using var store = Open();
+        var saved = store.Save(store.Current.Config with { RequireTrustedCountry = true, TrustedCountries = ["us", "GB"] }, store.Current.Version);
+        Assert.Empty(saved.Problems);
+        Assert.Contains("trusted countries +US +GB", _events.Latest[0].Message);
+        Assert.Contains("trusted country check enabled", _events.Latest[0].Message);
+
+        Edit("""{ "requireTrustedCountry": true, "trustedCountries": ["GB", "QZ"] }""");
+        store.LookForChanges();
+        Assert.Contains("trustedCountries[1]", store.FileError);
+        Assert.Same(saved.Current, store.Current);
+
+        Edit("""{ "requireTrustedCountry": false, "trustedCountries": [" gb "] }""");
+        store.LookForChanges();
+        Assert.Null(store.FileError);
+        Assert.Equal(["GB"], store.Current.Config.TrustedCountries);
+        Assert.Contains("trusted countries -US", _events.Latest[0].Message);
+        Assert.Contains("trusted country check disabled", _events.Latest[0].Message);
+    }
+
+    [Fact]
+    public void Disabling_a_site_country_filter_keeps_its_selection_across_restarts()
+    {
+        using var store = Open();
+        var site = Site with { RequireTrustedCountry = true, TrustedCountries = ["GB", " us "] };
+        var saved = store.Save(store.Current.Config with { Sites = [site] }, store.Current.Version);
+        Assert.Empty(saved.Problems);
+        Assert.False(saved.Current.Config.RequireTrustedCountry);
+        Assert.True(Assert.Single(saved.Current.Config.Sites).RequireTrustedCountry);
+
+        var disabled = store.Save(saved.Current.Config with { Sites = [site with { RequireTrustedCountry = false }] }, saved.Current.Version);
+        Assert.Empty(disabled.Problems);
+        Assert.NotEqual(saved.Current.Version, disabled.Current.Version);
+        Assert.Contains("site \"Intranet\" changed", _events.Latest[0].Message);
+        using var restarted = Open();
+        var restored = Assert.Single(restarted.Current.Config.Sites);
+        Assert.False(restored.RequireTrustedCountry);
+        Assert.Equal(["GB", "US"], restored.TrustedCountries);
+    }
+
+    [Fact]
+    public void Malformed_preview_settings_keep_the_last_working_copy_until_a_valid_reload()
+    {
+        const string damaged = """{"countryMode":"trustedOnly","trustedCountries":["\ud800"]}""";
+        Edit("""{"requireTrustedCountry":true,"trustedCountries":["GB"]}""");
+        using (var store = Open())
+        {
+            var original = store.Current;
+            Assert.NotEmpty(store.Import(damaged, original.Version).Problems);
+            Assert.Empty(store.History());
+            Edit(damaged);
+            store.LookForChanges();
+            Assert.NotNull(store.FileError);
+            Assert.Same(original, store.Current);
+        }
+
+        using var restarted = Open();
+        Assert.NotNull(restarted.FileError);
+        Assert.Equal(damaged, File.ReadAllText(_folder.Paths.Config));
+        Assert.True(restarted.Current.Config.RequireTrustedCountry);
+        Assert.Equal(["GB"], restarted.Current.Config.TrustedCountries);
+
+        Edit("""{"countryMode":"TrUsTeDoNlY","trustedCountries":["FR"]}""");
+        restarted.LookForChanges();
+        Assert.Null(restarted.FileError);
+        Assert.True(restarted.Current.Config.RequireTrustedCountry);
+        Assert.Equal(["FR"], restarted.Current.Config.TrustedCountries);
+    }
+
+    [Fact]
+    public void Previous_country_settings_are_read_but_only_the_trusted_list_is_written()
+    {
+        Edit("""{ "countryMode": "trustedOnly", "blockedCountries": ["FR"], "trustedCountries": ["us", "GB"] }""");
+        using var store = Open();
+        Assert.Null(store.FileError);
+        Assert.True(store.Current.Config.RequireTrustedCountry);
+        Assert.Equal(["US", "GB"], store.Current.Config.TrustedCountries);
+        var exported = System.Text.Encoding.UTF8.GetString(store.Export());
+        Assert.DoesNotContain("countryMode", exported);
+        Assert.DoesNotContain("blockedCountries", exported);
+
+        var inactive = store.Import("""{ "countryMode": "blockSelected", "blockedCountries": [], "trustedCountries": ["US"] }""", store.Current.Version);
+        Assert.Empty(inactive.Problems);
+        Assert.False(inactive.Current.Config.RequireTrustedCountry);
+        Assert.Equal(["US"], inactive.Current.Config.TrustedCountries);
+
+        var previous = store.Import("""{ "countryMode": "BlockSelected", "blockedCountries": [" us ", "GB"] }""", store.Current.Version);
+        Assert.Empty(previous.Problems);
+        using var restarted = Open();
+        Assert.True(restarted.Current.Config.RequireTrustedCountry);
+        Assert.DoesNotContain("US", restarted.Current.Config.TrustedCountries);
+        Assert.DoesNotContain("GB", restarted.Current.Config.TrustedCountries);
+        Assert.Contains("FR", restarted.Current.Config.TrustedCountries);
     }
 
     [Fact]
@@ -380,7 +478,12 @@ public sealed class ConfigStoreTests : IDisposable
 
         replica.Check(follower, CancellationToken.None);
         Assert.NotNull(follower.SyncStatus.Problem);
-        publisher.Save(publisher.Current.Config with { Sites = [Site] }, publisher.Current.Version);
+        publisher.Save(publisher.Current.Config with
+        {
+            Sites = [Site with { RequireTrustedCountry = true, TrustedCountries = ["FR", "GB"] }],
+            RequireTrustedCountry = true,
+            TrustedCountries = ["FR"],
+        }, publisher.Current.Version);
         primary.Check(publisher, CancellationToken.None);
         Assert.Null(publisher.SyncStatus.Problem);
         other.Check(publisher, CancellationToken.None);
@@ -393,7 +496,12 @@ public sealed class ConfigStoreTests : IDisposable
         Assert.Null(follower.SyncStatus.Problem);
         var current = follower.Current;
         Assert.Equal(8060, current.Config.Listen.HttpPort);
-        Assert.Equal("Intranet", Assert.Single(current.Config.Sites).Name);
+        Assert.True(current.Config.RequireTrustedCountry);
+        Assert.Equal(["FR"], current.Config.TrustedCountries);
+        var site = Assert.Single(current.Config.Sites);
+        Assert.Equal("Intranet", site.Name);
+        Assert.True(site.RequireTrustedCountry);
+        Assert.Equal(["FR", "GB"], site.TrustedCountries);
         Assert.NotEmpty(follower.Save(new ProxyConfig(), current.Version).Problems);
         Assert.NotEmpty(follower.Restore(Assert.Single(follower.History()).Id, current.Version).Problems);
         Assert.NotEmpty(follower.Import("{}", current.Version).Problems);
@@ -406,6 +514,91 @@ public sealed class ConfigStoreTests : IDisposable
         Assert.Same(current, follower.Current);
         using var restarted = new ConfigStore(local.Paths, log, replica);
         Assert.Equal(current.Version, restarted.Current.Version);
+    }
+
+    [Fact]
+    public void Follow_only_matching_database_and_settings_even_if_the_settings_did_not_change()
+    {
+        using var shared = new TestFolder();
+        using var local = new TestFolder();
+        var log = NullLogger<ConfigStore>.Instance;
+        using var primary = new ConfigSync("publisher", shared.Path, log);
+        using var replica = new ConfigSync("follower", shared.Path, log);
+        File.WriteAllBytes(_folder.Paths.Config, ConfigJson.Write(new ProxyConfig
+        {
+            CountryGroups = [new() { Name = "Office", Countries = ["NZ", "AU"] }],
+            Sites = [Site with { RequireTrustedCountry = true, TrustedCountryGroups = ["Office"] }],
+        }));
+        File.WriteAllText(local.Paths.Config, """{"listen":{"httpPort":8060}}""");
+        using var publisher = new ConfigStore(_folder.Paths, log, primary);
+        using var follower = new ConfigStore(local.Paths, log, replica);
+        var previous = follower.Current;
+        var manifest = Path.Combine(shared.Path, "hyproxy.country.json");
+        primary.Check(publisher, CancellationToken.None);
+        var expected = File.ReadAllBytes(manifest);
+        foreach (var content in new byte[]?[] { null, "{bad"u8.ToArray(),
+            ConfigSync.CountryManifest("different"u8.ToArray(), CountryDatabase.Version.Sha256!),
+            ConfigSync.CountryManifest(publisher.Export(), new string('0', 64)) })
+        {
+            if (content is null) File.Delete(manifest);
+            else File.WriteAllBytes(manifest, content);
+            replica.Check(follower, CancellationToken.None);
+            Assert.NotNull(replica.Status.Problem);
+            Assert.False(replica.Status.CountryDatabaseVerified);
+            Assert.Same(previous, follower.Current);
+            Assert.Empty(follower.History());
+        }
+
+        primary.Check(publisher, CancellationToken.None);
+        Assert.Equal(expected, File.ReadAllBytes(manifest));
+        replica.Check(follower, CancellationToken.None);
+        Assert.Null(replica.Status.Problem);
+        Assert.True(replica.Status.CountryDatabaseVerified);
+        var snapshot = follower.Current;
+        Assert.Equal(8060, snapshot.Config.Listen.HttpPort);
+        Assert.Equal(["Office"], Assert.Single(snapshot.Config.Sites).TrustedCountryGroups);
+        Assert.Equal("Office", Assert.Single(snapshot.Config.CountryGroups).Name);
+        File.WriteAllBytes(manifest, ConfigSync.CountryManifest(publisher.Export(), new string('a', 64)));
+        replica.Check(follower, CancellationToken.None);
+        Assert.Contains("databases differ", replica.Status.Problem);
+        Assert.Same(snapshot, follower.Current);
+        Assert.Single(follower.History());
+
+        File.Delete(manifest);
+        File.WriteAllText(Path.Combine(shared.Path, "hyproxy.settings.json"), "{}");
+        replica.Check(follower, CancellationToken.None);
+        Assert.Contains("manifest is missing", replica.Status.Problem);
+        Assert.Same(snapshot, follower.Current);
+        Assert.Single(follower.History());
+    }
+
+    [Fact]
+    public void A_follower_recovers_after_malformed_preview_settings_are_replaced()
+    {
+        using var shared = new TestFolder();
+        var file = Path.Combine(shared.Path, "hyproxy.settings.json");
+        var log = NullLogger<ConfigStore>.Instance;
+        using var replica = new ConfigSync("follower", shared.Path, log);
+        Edit("""{"listen":{"httpPort":8060},"requireTrustedCountry":true,"trustedCountries":["GB"]}""");
+        using var follower = new ConfigStore(_folder.Paths, log, replica);
+        var original = follower.Current;
+        File.WriteAllText(file, """{"countryMode":"trustedOnly","\ud800":["FR"]}""");
+        replica.Check(follower, CancellationToken.None);
+        Assert.NotNull(follower.SyncStatus.Problem);
+        Assert.Same(original, follower.Current);
+        Assert.Empty(follower.History());
+
+        File.WriteAllText(file, """{"countryMode":"TrustedOnly","trustedCountries":["FR"]}""");
+        replica.Check(follower, CancellationToken.None);
+        Assert.Contains("manifest is missing", follower.SyncStatus.Problem);
+        Assert.Same(original, follower.Current);
+        File.WriteAllBytes(Path.Combine(shared.Path, "hyproxy.country.json"),
+            ConfigSync.CountryManifest(File.ReadAllBytes(file), CountryDatabase.Version.Sha256!));
+        replica.Check(follower, CancellationToken.None);
+        Assert.Null(follower.SyncStatus.Problem);
+        Assert.Equal(8060, follower.Current.Config.Listen.HttpPort);
+        Assert.True(follower.Current.Config.RequireTrustedCountry);
+        Assert.Equal(["FR"], follower.Current.Config.TrustedCountries);
     }
 
     [Fact]

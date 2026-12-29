@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using ReverseProxy.Access;
 using ReverseProxy.Config;
 using ReverseProxy.Hosting;
 
@@ -23,6 +25,37 @@ public class ConfigCheckTests
         var (config, problems) = ConfigCheck.Run(new ProxyConfig());
         Assert.Empty(problems);
         Assert.Equal(["127.0.0.1", "::1"], config.AllowedClients);
+        Assert.False(config.RequireTrustedCountry);
+        Assert.Empty(config.TrustedCountries);
+    }
+
+    [Fact]
+    public void Invalid_country_codes_are_reported_at_their_original_positions()
+    {
+        var config = new ProxyConfig { TrustedCountries = ["US", "us", "QZ", "GB", "Uſ", "", null!, "USA", "A1"] };
+        Assert.Equal(["trustedCountries[2]", "trustedCountries[4]", "trustedCountries[5]", "trustedCountries[6]",
+            "trustedCountries[7]", "trustedCountries[8]"], FieldsWithProblems(config));
+    }
+
+    [Fact]
+    public void Enabling_the_country_filter_requires_a_selection()
+    {
+        var config = new ProxyConfig { RequireTrustedCountry = true };
+        Assert.Equal(["trustedCountries"], FieldsWithProblems(config));
+        Assert.Empty(FieldsWithProblems(config with { TrustedCountries = ["GB"] }));
+    }
+
+    [Fact]
+    public void Site_country_filters_require_their_own_selection_and_report_the_right_site()
+    {
+        var shop = Good with { Name = "Shop", Hosts = ["shop.example.com"], RequireTrustedCountry = true };
+        var config = new ProxyConfig { RequireTrustedCountry = true, TrustedCountries = ["GB"], Sites = [Good, shop] };
+        Assert.Equal(["sites[1].trustedCountries"], FieldsWithProblems(config));
+
+        var invalid = shop with { RequireTrustedCountry = false, TrustedCountries = ["GB", "QZ", null!] };
+        Assert.Equal(["sites[1].trustedCountries[1]", "sites[1].trustedCountries[2]"],
+            FieldsWithProblems(config with { Sites = [Good, invalid] }));
+        Assert.Equal(["US", "FR"], Tidy(shop with { TrustedCountries = [" us ", "US", "fr"] }).TrustedCountries);
     }
 
     [Theory]
@@ -157,11 +190,13 @@ public class ConfigCheckTests
         var (once, problems) = ConfigCheck.Run(new()
         {
             AllowedClients = ["10.1.2.3/8", "10.0.0.0/8", "10.0.0.1 - 10.0.0.9"],
+            TrustedCountries = ["gb", " GB ", "fr"],
             Sites = [Good with { Hosts = ["*.Example.com", "Bücher.example.com"], Path = "app/", Servers = [new() { Address = "APP01/" }], HealthCheck = new() { Path = "health?full=1" } }],
             Rules = [new() { Name = " Rule ", Clients = ["::0/0"], Servers = ["app01"], Paths = ["*.bak"] }],
         });
         Assert.Empty(problems);
         Assert.Equal(["10.0.0.0/8", "10.0.0.1-10.0.0.9"], once.AllowedClients);
+        Assert.Equal(["GB", "FR"], once.TrustedCountries);
         Assert.Equal(Encoding.UTF8.GetString(ConfigJson.Write(once)), Encoding.UTF8.GetString(ConfigJson.Write(ConfigCheck.Run(once).Config)));
     }
 
@@ -173,6 +208,24 @@ public class ConfigCheckTests
     [InlineData("""{"sites": [{"name": "A", "loadBalancing": "random"}]}""", "sites[0].loadBalancing")]
     [InlineData("""{"rules": [{"action": 1}]}""", "rules[0].action")]
     [InlineData("""{"allowedClients": null}""", "allowedClients")]
+    [InlineData("""{"blockedCountries": null}""", "blockedCountries")]
+    [InlineData("""{"trustedCountries": null}""", "trustedCountries")]
+    [InlineData("""{"countryGroups": null}""", "countryGroups")]
+    [InlineData("""{"countryGroups": [{"countries": null}]}""", "countryGroups[0].countries")]
+    [InlineData("""{"trustedCountryGroups": null}""", "trustedCountryGroups")]
+    [InlineData("""{"sites": [{"trustedCountryGroups": null}]}""", "sites[0].trustedCountryGroups")]
+    [InlineData("""{"blockedCountries":["US"],"countryGroups":[{"name":"Office","countries":["US"]}],"trustedCountryGroups":["Office"]}""", "trustedCountryGroups")]
+    [InlineData("""{"requireTrustedCountry": 1}""", "requireTrustedCountry")]
+    [InlineData("""{"sites": [{"trustedCountries": null}]}""", "sites[0].trustedCountries")]
+    [InlineData("""{"sites": [{"requireTrustedCountry": 1}]}""", "sites[0].requireTrustedCountry")]
+    [InlineData("""{"countryMode": "trustedOnly", "requireTrustedCountry": false}""", "countryMode")]
+    [InlineData("""{"blockedCountries": ["QZ"]}""", "blockedCountries")]
+    [InlineData("""{"trustedCountries": ["GB"], "trustedCountries": []}""", "trustedCountries")]
+    [InlineData("""{"countryMode": "trustedOnly", "trustedCountries": ["GB"], "trustedCountries": []}""", "repeated")]
+    [InlineData("""{"countryMode": "unknown"}""", "countryMode")]
+    [InlineData("""{"countryMode": 1}""", "countryMode")]
+    [InlineData("""{"countryMode": null}""", "countryMode")]
+    [InlineData("""{"countryMode": "trustedOnly", "trustedCountry": ["GB"]}""", "trustedCountry")]
     [InlineData("{\n\"listen\": {\n\"httpPort\": \"80\"}}", "Line 3")]
     [InlineData("{ \"listen\": ", "Line 1")]
     [InlineData("", "Line 1")]
@@ -181,6 +234,27 @@ public class ConfigCheckTests
     {
         Assert.False(ConfigJson.TryRead(Encoding.UTF8.GetBytes(json), out _, out var error));
         Assert.Contains(expected, error);
+    }
+
+    [Theory]
+    [InlineData("""{"countryMode":"\ud800"}""")]
+    [InlineData("""{"countryMode":"trustedOnly","\ud800":"invalid key"}""")]
+    [InlineData("""{"countryMode":"trustedOnly","trustedCountries":["\udc00"]}""")]
+    [InlineData("""{"blockedCountries":["\ud800"]}""")]
+    [InlineData("""{"blockedCountries":["US"],"sites":[{"name":"\ud800"}]}""")]
+    public void Malformed_preview_text_is_a_validation_error(string json)
+    {
+        Assert.False(ConfigJson.TryRead(Encoding.UTF8.GetBytes(json), out _, out var error));
+        Assert.NotEmpty(error);
+    }
+
+    [Fact]
+    public void Blocking_every_country_in_the_preview_requires_an_explicit_migration()
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(new { countryMode = "BlockSelected", blockedCountries = CountryDatabase.Codes });
+        Assert.False(ConfigJson.TryRead(json, out _, out var error));
+        Assert.Contains("blockedCountries excludes every supported country", error);
+        Assert.Contains("allowedClients", error);
     }
 
     [Fact]
@@ -196,11 +270,15 @@ public class ConfigCheckTests
     {
         var config = new ProxyConfig
         {
+            RequireTrustedCountry = true,
+            TrustedCountries = ["US", "FR"],
             Sites = [Good with { Name = "Bücher <&> \"Büro\"", LoadBalancing = LoadBalancing.FirstAvailable, StickySessions = true }],
             Rules = [new() { Name = "Rule", Action = RuleAction.Allow }],
         };
         var json = ConfigJson.Write(config);
         Assert.True(ConfigJson.TryRead(json, out var read, out var error), error);
+        Assert.True(read.RequireTrustedCountry);
+        Assert.Equal(config.TrustedCountries, read.TrustedCountries);
         Assert.Equal(json, ConfigJson.Write(read));
         Assert.Contains("\"loadBalancing\": \"firstAvailable\"", Encoding.UTF8.GetString(json));
         Assert.Contains("Bücher <&>", Encoding.UTF8.GetString(json));

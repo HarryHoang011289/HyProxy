@@ -7,6 +7,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using ReverseProxy.Access;
 using ReverseProxy.Admin;
 using ReverseProxy.Config;
 using ReverseProxy.Hosting;
@@ -23,6 +24,10 @@ internal static class CommandLine
           ReverseProxy.exe set-password    Sets the password of the admin page
           ReverseProxy.exe check           Checks config.json and lists what is wrong with it
           ReverseProxy.exe show            Shows the settings the way the proxy understands them
+          ReverseProxy.exe country-db      Shows the country database for the next start
+              --file <mmdb> --sha256 <hex> Verifies and installs a local update for the next start
+          ReverseProxy.exe country-db-reset
+                                           Uses the bundled database on the next start
           ReverseProxy.exe certificate --host <name>
                                            Shows the selected exact-name certificate thumbprint as JSON
           ReverseProxy.exe init            Creates config.json in a new installation
@@ -61,7 +66,14 @@ internal static class CommandLine
             switch (command)
             {
                 case "run":
+                    CountryDatabase.Configure(paths);
                     await RunServerAsync(paths);
+                    return 0;
+                case "country-db":
+                    return CountryData(paths, options.GetValueOrDefault("file"), options.GetValueOrDefault("sha256"));
+                case "country-db-reset":
+                    CountryFile.Reset(paths);
+                    Console.WriteLine("Restart HyProxy to use the bundled country database.");
                     return 0;
                 case "set-password":
                     return SetPassword(paths);
@@ -103,7 +115,8 @@ internal static class CommandLine
             if (args[i].StartsWith("--", StringComparison.Ordinal))
             {
                 var name = args[i][2..];
-                var known = KnownOptions.Contains(name) || (command == "certificate" && name == "host");
+                var known = KnownOptions.Contains(name) || (command == "certificate" && name == "host") ||
+                    (command == "country-db" && name is "file" or "sha256");
                 if (!known || i + 1 == args.Length)
                 {
                     error = known ? $"{args[i]} needs a value." : $"{args[i]} is not a known option.";
@@ -112,7 +125,7 @@ internal static class CommandLine
 
                 options[name] = args[++i];
             }
-            else if (i == 0 && args[i] is "run" or "set-password" or "check" or "show" or "init" or "version" or "certificate")
+            else if (i == 0 && args[i] is "run" or "set-password" or "check" or "show" or "init" or "version" or "certificate" or "country-db" or "country-db-reset")
             {
                 command = args[i];
             }
@@ -124,6 +137,34 @@ internal static class CommandLine
         }
 
         return true;
+    }
+
+    private static int CountryData(AppPaths paths, string? file, string? sha256)
+    {
+        if (file is null && sha256 is null)
+        {
+            using var current = CountryFile.Open(paths);
+            Console.WriteLine(JsonSerializer.Serialize(current.Version, ShowOptions));
+            return current.Version.Problem is null ? 0 : 1;
+        }
+
+        if (string.IsNullOrWhiteSpace(file) || sha256?.Length != 64 || !sha256.All(char.IsAsciiHexDigit))
+        {
+            Console.Error.WriteLine("Specify --file and the expected 64-digit hexadecimal --sha256 together.");
+            return 2;
+        }
+
+        try
+        {
+            var installed = CountryFile.Install(paths, file, sha256);
+            Console.WriteLine($"Verified {installed.Updated:yyyy-MM-dd} · SHA-256 {installed.Sha256}. Restart HyProxy to activate the update.");
+            return 0;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
+        }
     }
 
     private static int ShowCertificate(string? host)

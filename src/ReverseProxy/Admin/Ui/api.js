@@ -13,6 +13,7 @@ export class ApiError extends Error {
     this.status = status;
     /** What is wrong with the settings, as [{ field, message }]. */
     this.problems = answer?.problems ?? [];
+    this.review = answer?.review;
   }
 }
 
