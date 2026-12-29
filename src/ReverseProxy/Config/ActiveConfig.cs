@@ -103,6 +103,7 @@ public sealed class ActiveConfig
     private static ClusterConfig ToCluster(SiteConfig site) => new()
     {
         ClusterId = site.Name,
+        Metadata = HealthProbe.Metadata(site),
         LoadBalancingPolicy = site.LoadBalancing switch
         {
             LoadBalancing.LeastBusy => LoadBalancingPolicies.LeastRequests,
@@ -151,7 +152,7 @@ public sealed class ActiveConfig
             {
                 Address = item.server.Address,
                 // Health checks ask for the site's own name, as visitors do. IIS needs it to pick the right site.
-                Host = site.SendOriginalHost && !site.Hosts[0].StartsWith('*') ? site.Hosts[0] : null,
+                Host = HealthProbe.HostFor(site),
                 Metadata = new Dictionary<string, string> { [FirstAvailablePolicy.PositionKey] = item.i.ToString() },
             },
             StringComparer.OrdinalIgnoreCase),

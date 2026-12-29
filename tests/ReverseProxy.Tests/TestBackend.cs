@@ -25,8 +25,10 @@ internal sealed class TestBackend : IAsyncDisposable
 
     /// <summary>Requests that visitors made; health checks are counted separately.</summary>
     public ConcurrentQueue<Received> Requests { get; } = new();
+    public bool RecordRequests { get; set; } = true;
 
     public int HealthChecks;
+    public ConcurrentQueue<Received> Probes { get; } = new();
 
     /// <summary>What health checks get to see.</summary>
     public volatile int HealthStatus = 200;
@@ -63,12 +65,16 @@ internal sealed class TestBackend : IAsyncDisposable
         {
             if (context.Request.Headers.UserAgent.ToString().Contains("Active Health Check"))
             {
+                Probes.Enqueue(new Received(context));
                 Interlocked.Increment(ref HealthChecks);
                 context.Response.StatusCode = HealthStatus;
                 return;
             }
 
-            Requests.Enqueue(new Received(context));
+            if (RecordRequests)
+            {
+                Requests.Enqueue(new Received(context));
+            }
             await _handler(context);
         });
         return _app.StartAsync();

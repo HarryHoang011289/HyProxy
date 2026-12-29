@@ -54,6 +54,7 @@ internal sealed class ProxyApp : IAsyncDisposable
         services.AddSingleton<RequestLimit>();
         services.AddSingleton<ServerRetry>();
         services.AddSingleton<ServerHealth>();
+        services.AddSingleton<IProbingRequestFactory, HealthProbe>();
         services.AddSingleton<IActiveHealthCheckPolicy>(provider => provider.GetRequiredService<ServerHealth>());
         services.AddSingleton<IPassiveHealthCheckPolicy>(provider => provider.GetRequiredService<ServerHealth>());
         services.AddSingleton<IClusterChangeListener, CheckChangedSites>();
