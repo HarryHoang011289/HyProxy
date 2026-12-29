@@ -38,7 +38,7 @@ It is one `.exe` that runs as a Windows service. Nothing else needs to be instal
 
    The script asks for a new password for the admin page, installs the service, opens the Windows firewall for it and starts it.
 
-5. Open <http://localhost:9900> on the server and sign in.
+5. Open <http://localhost:9900> on the server and sign in as `admin` with the password you chose.
 
 Other options of `install.ps1`: `-HttpPort`, `-HttpsPort` (0 switches one off), `-AdminPort` and `-Address`.
 
@@ -86,6 +86,35 @@ Don't open port 8080 in the Windows firewall. That way, nobody gets around the p
 
 The servers see the proxy's address as the client. The visitor's real address is in the `X-Forwarded-For` header. `X-Forwarded-Proto` and `X-Forwarded-Host` hold the original `http` or `https` and host name. To see visitors' addresses in the IIS log, open *Logging*, *Select Fields* in IIS Manager and add the request header `X-Forwarded-For`.
 
+### Per-site limits and headers
+
+In *Sites → Edit → More settings*, set *Requests per minute per client IP*. Zero (the default) disables limiting. Counts use fixed UTC minutes on each proxy. A client over its limit gets HTTP 429 with `Retry-After`. Clients behind the same NAT share a quota. Backend retries count once. At 100,000 distinct limited site and client pairs in a minute, new pairs must wait until the next minute.
+
+Set request headers sent to backends and response headers returned to visitors, one per line, such as `X-Office: London`. Each replaces the existing value. Use printable ASCII. Transport, forwarding and authentication headers are reserved. These settings apply to proxied traffic. Keep secrets out of headers because the settings appear in exports, backups and synchronized files.
+
+These are optional properties of each site in `config.json`. Existing sites start with no limit and no custom headers.
+
+```json
+{
+  "requestsPerMinute": 120,
+  "requestHeaders": { "X-Office": "London" },
+  "responseHeaders": { "X-Frame-Options": "SAMEORIGIN" }
+}
+```
+
+### Optional Windows certificate enrollment
+
+For an enterprise Windows enrollment policy, use the included `renew-certificate.ps1` with a template approved for the exact server name and Server Authentication. Check its behavior first from an elevated Windows PowerShell session on the server.
+
+```powershell
+Set-Location 'C:\Program Files\ReverseProxy'
+.\renew-certificate.ps1 -DnsName intranet.example.com -Template ProxyTls -WhatIf
+```
+
+Replace the example name and template with values approved by your certificate administrator. To automate, run the same command without `-WhatIf` daily in Windows Task Scheduler for each approved name, under an identity authorized to enroll into the machine store. Use a protected installation directory. The installer leaves scheduling off. Remove any scheduled invocation before uninstalling.
+
+The script uses [Windows Get-Certificate](https://learn.microsoft.com/en-us/powershell/module/pki/get-certificate?view=windowsserver2025-ps). It checks exact DNS names, resumes a matching pending request and requests a replacement within 30 days of expiration or the last quarter of the lifetime, whichever is shorter. It leaves older certificates in place. Check trust and key access in *Certificates*. For public ACME or wildcard certificates, continue using your existing issuer and import workflow.
+
 ## Sites with Windows sign-in
 
 Some internal sites sign visitors in with their Windows account, using NTLM or Kerberos. That sign-in belongs to one network connection, and the proxy shares its connections between visitors, so it does not pass such sign-ins on. Visitors would get a page that says so.
@@ -128,6 +157,16 @@ The files are in `C:\ProgramData\ReverseProxy\logs`, one per day: `traffic-2026-
 What follows the `?` in an address is left out by default, because it often contains passwords or tokens.
 
 In Excel, open the files with *Data*, *From Text/CSV*. If Excel refuses today's file because the proxy is still writing to it, copy the file and open the copy.
+
+## Managing the proxy
+
+- **Traffic** shows counts for ten minutes, one hour or 24 hours. The longer views also show HTTP request count, mean duration and bytes transferred. History uses fixed intervals in memory and resets on service restart. CSV files remain available independently.
+- **Accounts** lets the built-in `admin` create or remove named administrators. Each can view traffic, edit settings and change their own password. A removed account loses access immediately. The latest 200 dashboard actions are kept locally. Use *Refresh* to update the list. Manual file edits appear in the Windows event log separately.
+- **Settings → Configuration history** exports JSON and restores or imports a full set of settings, including ports. Review the file first. A stale replacement is rejected. The previous file is backed up locally. Credentials, certificates, audit and traffic data are excluded. Back up `admin-password.json`, `admin-accounts.json` and `admin-audit.json` separately with administrator-only access.
+- **Multiple servers** can share settings using one publisher and read-only followers. See [synchronization setup](docs/sync.md). Each machine keeps local ports, certificates, credentials and counters. The default is standalone.
+- **Reloads** keep requests already forwarding on their chosen settings. A request caught between routing versions can briefly receive HTTP 503. Check *Events* if that persists.
+
+Before upgrading, keep a copy of your old settings with the previous executable. Older releases reject new JSON fields, so use the matching backup if you roll back.
 
 ## Everyday tasks
 
@@ -186,7 +225,7 @@ The proxy writes important events to the Windows *Application* log under the sou
 ## Good to know
 
 - The service runs as the Windows system account (LocalSystem). That lets it read the private keys of all certificates, including renewed ones, without extra permissions for each. Only administrators can open the folder with settings, password and logs.
-- The program is not digitally signed. If your company only allows signed programs, sign `ReverseProxy.exe` and the two scripts with your own certificate first.
+- The program is not digitally signed. If your company only allows signed programs, sign `ReverseProxy.exe` and the scripts with your own certificate first.
 - Visitors can use TLS 1.2 and, from Windows Server 2022 on, TLS 1.3. Older encryption is refused.
 - It forwards web traffic only: no remote desktop, databases or mail.
 - It contains .NET, ASP.NET Core and YARP, copyright .NET Foundation and Contributors, under the MIT license.
@@ -200,7 +239,7 @@ dotnet publish src/ReverseProxy -c Release -r win-x64 -o dist/ReverseProxy
 ```
 
 ```powershell
-Copy-Item scripts/*.ps1, README.md dist/ReverseProxy
+Copy-Item scripts/*.ps1, README.md, docs/sync.md dist/ReverseProxy
 ```
 
 `dist/ReverseProxy` then has everything `install.ps1` needs. The version number is in `Directory.Build.props`.
@@ -212,3 +251,18 @@ dotnet test
 ```
 
 They use high ports on localhost only. Some briefly add certificates to your own certificate store and remove them again.
+
+### Development checks
+
+Run these commands in the repository root on Windows with .NET 10, Node 24, Python 3.12 and Edge. The optional browser checks use a temporary loopback-only service and their own data folder.
+
+```powershell
+dotnet test ReverseProxy.slnx -c Release
+node --test tests/ui/site-edit.test.mjs
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/scripts/renew-certificate.tests.ps1
+python -m pip install --target obj/ui-testing -r tests/ui/requirements.txt
+$env:PYTHONPATH = 'obj/ui-testing'
+python tests/ui/smoke.py
+```
+
+The certificate workflow tests substitute a local fake enrollment provider. CI runs the Windows checks and a separate Linux job for the TCP backlog timeout test. Run the single-file publish check above before packaging a release.

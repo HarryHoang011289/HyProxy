@@ -19,6 +19,7 @@ export function open(page) {
         h('li', {}, 'On this server, run ', h('code', {}, 'certlm.msc'), ' (Certificates, Local Computer).'),
         h('li', {}, 'Open Personal, then Certificates. Right-click and choose All Tasks, Import.'),
         h('li', {}, 'Import the certificate as a .pfx file, which contains its private key. If the proxy has the key, the certificate appears here.')),
+      h('p', {}, 'For automatic enrollment and renewal through Windows, see renew-certificate.ps1 in the installation folder and the README.'),
       h('p', { class: 'quiet-text' }, 'Certificates that were requested on this server through your company\'s certificate authority, or by tools such as win-acme, work as well.')));
 
   async function load() {
