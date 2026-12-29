@@ -255,15 +255,25 @@ They use high ports on localhost only. Some briefly add certificates to your own
 
 ### Development checks
 
-Run these commands in the repository root on Windows with .NET 10, Node 24, Python 3.12 and Edge. The optional browser checks use a temporary loopback-only service and their own data folder.
+From a source checkout on Windows, use PowerShell 7.2 or later with .NET 10, Node 24, Python 3.12 and Edge. Install the test dependencies in a local folder, then run the same checks as CI.
 
 ```powershell
-dotnet test ReverseProxy.slnx -c Release
-node --test tests/ui/site-edit.test.mjs
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/scripts/renew-certificate.tests.ps1
-python -m pip install --target obj/ui-testing -r tests/ui/requirements.txt
-$env:PYTHONPATH = 'obj/ui-testing'
-python tests/ui/smoke.py
+python -m pip install --target obj/ui-testing -r tests/ui/requirements.txt -r tests/skills/requirements.txt
+$env:PYTHONPATH = (Resolve-Path obj/ui-testing).Path
+python tests/skills/validate.py
+pwsh -NoProfile -File .agents/skills/hyproxy-test/scripts/verify.ps1
 ```
 
-The certificate workflow tests substitute a local fake enrollment provider. CI runs the Windows checks and a separate Linux job for the TCP backlog timeout test. Run the single-file publish check above before packaging a release.
+The verification script runs Release tests, Node tests, PowerShell tests and an Edge smoke test against a temporary loopback service. The PowerShell tests use an isolated data folder and test doubles for certificate enrollment. To focus on one area, append `-Suite JavaScript`, `-Suite Browser`, `-Suite PowerShell` or `-Suite DotNet -Filter 'FullyQualifiedName~RoutingTests'`. CI runs `-Suite LinuxTimeout` separately on Linux for the TCP backlog test that Windows skips.
+
+To build a checked ZIP and SHA-256 file in `dist`, run the following from the source checkout. The script derives the version from `Directory.Build.props`, checks the executable and verifies each ZIP entry. It preserves existing packages.
+
+```powershell
+pwsh -NoProfile -File .agents/skills/hyproxy-release/scripts/package.ps1
+```
+
+### Project skills
+
+The source repository includes a workflow index in `AGENTS.md` and eight Codex skills in `.agents/skills`. For example, ask `$hyproxy-review` to review a branch or `$hyproxy-config` to extend a setting. The verification, packaging and read-only diagnostic scripts also work directly from PowerShell without Codex.
+
+To inspect an offline data folder, use `pwsh -NoProfile -File .agents/skills/hyproxy-diagnose/scripts/diagnose.ps1 -DataPath 'C:\Cases\ProxyCopy'`. Omit `-DataPath` to inspect the local installation. The summary excludes raw settings, event messages and traffic records.

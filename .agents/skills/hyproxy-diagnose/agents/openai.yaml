@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyProxy Diagnostics"
+  short_description: "Investigate Windows proxy and configuration problems"
+  default_prompt: "Use $hyproxy-diagnose to investigate why a HyProxy site returns HTTP 502 and summarize the evidence."
