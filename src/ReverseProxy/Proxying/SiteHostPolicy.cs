@@ -21,7 +21,7 @@ internal sealed class SiteHostPolicy : MatcherPolicy, IEndpointSelectorPolicy
 
     public Task ApplyAsync(HttpContext httpContext, CandidateSet candidates)
     {
-        var host = httpContext.Request.Host.Host;
+        var host = HostPattern.CanonicalHost(httpContext.Request.Host.Host);
         for (var i = 0; i < candidates.Count; i++)
         {
             var pattern = candidates[i].Endpoint.Metadata.GetMetadata<RouteModel>()?.Config.Metadata?.GetValueOrDefault(HostKey);

@@ -14,7 +14,7 @@ using Yarp.ReverseProxy.Model;
 namespace ReverseProxy.Proxying;
 
 /// <summary>The steps every request goes through, in the order in which <see cref="ProxyApp"/> adds them.</summary>
-internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, TrafficLog trafficLog, RequestLimit limit, TimeProvider time, ILogger<ProxyPipeline> log)
+internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, TrafficLog trafficLog, RequestLimit limit, Port https, TimeProvider time, ILogger<ProxyPipeline> log)
 {
     /// <summary>Marks requests this proxy has sent, so it notices when one comes back to it.</summary>
     public const string LoopHeader = "X-ReverseProxy-Id";
@@ -124,8 +124,14 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
                 "Request loop", "A server address of this site leads back to the proxy itself. The administrator needs to correct it.");
         }
 
-        if (site.RedirectToHttps && !context.Request.IsHttps && active.HttpsPort is { } port)
+        if (site.RedirectToHttps && !context.Request.IsHttps)
         {
+            if (https.OpenAt(context.Connection.LocalIpAddress) is not { } port)
+            {
+                return Stop(context, StatusCodes.Status503ServiceUnavailable, TrafficResult.ServerError,
+                    "HTTPS is not listening", "HTTPS unavailable", "Please try again later.");
+            }
+
             var host = port == 443 ? new HostString(context.Request.Host.Host) : new HostString(context.Request.Host.Host, port);
             // 307 keeps the method and body, and browsers don't remember it if the setting is changed back.
             context.Response.StatusCode = StatusCodes.Status307TemporaryRedirect;

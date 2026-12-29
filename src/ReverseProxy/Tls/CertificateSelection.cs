@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Security.Authentication;
+using ReverseProxy.Access;
 using ReverseProxy.Config;
 
 namespace ReverseProxy.Tls;
@@ -15,7 +16,7 @@ internal sealed class CertificateSelection(ConfigStore store, CertificateCatalog
     {
         // Clients that connect by IP address or are very old don't send a name. They get the first site's certificate.
         var host = hello.ServerName.Length > 0
-            ? hello.ServerName
+            ? HostPattern.CanonicalHost(hello.ServerName)
             : store.Current.Config.Sites.SelectMany(site => site.Hosts).FirstOrDefault(name => certificates.Find(name) is not null) ?? "";
         if (certificates.Find(host) is not { } certificate)
         {

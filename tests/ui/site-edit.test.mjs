@@ -38,6 +38,48 @@ test('a shared address survives in global rules but a scoped rule follows the ed
   assert.deepEqual(config.rules.map(rule => rule.name), ['Shared']);
 });
 
+test('multi-site and global rules warn about lost coverage even when their lists stay unchanged', () => {
+  const config = setup();
+  config.sites[1] = site('Other', 'a');
+  config.rules[0].sites.push('OTHER');
+  config.rules.push({ name: 'Shared', action: 'allow', sites: [], servers: ['A'] });
+  const changes = changeSite(config, 0, site('Intranet', 'd', 'b'), ['a', 'b']);
+  assert.deepEqual(changes, [
+    'The block rule "Block" no longer covers Intranet on a',
+    'The allow rule "Shared" no longer covers Intranet on a',
+  ]);
+  assert.deepEqual(config.rules.map(rule => rule.servers), [['a'], ['a']]);
+});
+
+test('server aliases are normalized before comparing newly covered site and server pairs', () => {
+  const config = setup();
+  config.rules[0].sites = [];
+  assert.deepEqual(changeSite(config, undefined, site('Public', 'HTTP://A:80/')),
+    ['The block rule "Block" now covers Public on HTTP://A:80/']);
+  assert.deepEqual(changeSite(config, 2, site('Public', 'a'), ['HTTP://A:80/']), []);
+});
+
+test('Unicode and punycode server names remain distinct rule targets across unrelated edits', () => {
+  const unicode = 'http://büro.test';
+  const ascii = 'http://xn--bro-hoa.test';
+  const config = {
+    sites: [site('Intranet', unicode), site('Other', ascii), site('Third', 'c')],
+    rules: [{ name: 'Block', action: 'block', sites: ['Intranet'], servers: [unicode] }],
+  };
+  assert.deepEqual(changeSite(config, 2, site('Third', 'd'), ['c']), []);
+  assert.deepEqual(config.rules[0].servers, [unicode]);
+  config.rules[0].sites = [];
+  assert.deepEqual(changeSite(config, 0, site('Intranet', ascii), [unicode]),
+    [`The block rule "Block" no longer covers Intranet on ${unicode}, now covers Intranet on ${ascii}, now covers Other on ${ascii}`]);
+});
+
+test('a renamed backend cannot silently extend a rule to an existing site', () => {
+  const config = setup();
+  config.rules[0].sites.push('Other');
+  const changes = changeSite(config, 0, site('Intranet', 'c', 'b'), ['a', 'b']);
+  assert.match(changes[0], /now covers Other on c/);
+});
+
 test('headers preserve punctuation and reject duplicate names', () => {
   assert.equal(parseHeaders('X-Info: a, b; c:d')['X-Info'], 'a, b; c:d');
   assert.throws(() => parseHeaders('X-Test: one\nx-test: two'));

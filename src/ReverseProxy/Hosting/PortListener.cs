@@ -20,16 +20,37 @@ public sealed class Port(string name, bool quiet = false) : EndPoint
 {
     private readonly Lock _lock = new();
     private TaskCompletionSource _changed = NewSignal();
+    private volatile IPEndPoint? _wanted;
+    private volatile IPEndPoint? _open;
+    internal volatile IPAddress[] SharedAddresses = [];
 
     public string Name { get; } = name;
 
     internal bool Quiet { get; } = quiet;
 
     /// <summary>What the settings ask for; null means off.</summary>
-    public IPEndPoint? Wanted { get; private set; }
+    public IPEndPoint? Wanted => _wanted;
 
     /// <summary>What is really open right now.</summary>
-    public IPEndPoint? Open { get; internal set; }
+    public IPEndPoint? Open { get => _open; internal set => _open = value; }
+
+    // HTTP and HTTPS can finish moving at different times. A port on another interface is no fallback.
+    internal int? OpenAt(IPAddress? local)
+    {
+        if (Open is not { } endpoint || local is null)
+        {
+            return null;
+        }
+
+        local = AddressRange.Normalize(local);
+        var address = AddressRange.Normalize(endpoint.Address);
+        if (address.Equals(local)) return endpoint.Port;
+        var wildcard = address.Equals(IPAddress.IPv6Any) ||
+            (address.Equals(IPAddress.Any) && local.AddressFamily == AddressFamily.InterNetwork);
+        return wildcard && !SharedAddresses.Contains(local) ? endpoint.Port : null;
+    }
+
+    internal IReadOnlyList<Port> Group { get; set; } = [];
 
     /// <summary>Why <see cref="Wanted"/> could not be opened, or null.</summary>
     public string? Problem { get; internal set; }
@@ -57,9 +78,50 @@ public sealed class Port(string name, bool quiet = false) : EndPoint
                 return;
             }
 
-            Wanted = endPoint;
-            _changed.TrySetResult();
-            _changed = NewSignal();
+            _wanted = endPoint;
+            SignalChange();
+        }
+    }
+
+    private void SignalChange()
+    {
+        _changed.TrySetResult();
+        _changed = NewSignal();
+    }
+
+    // A cycle cannot complete if every listener keeps its old socket until the new one opens.
+    internal bool IsSwap(int old, int next)
+    {
+        for (var i = 0; i < Group.Count; i++)
+        {
+            if (Group.FirstOrDefault(other => other.Open?.Port == next)?.Wanted?.Port is not { } target || target == next)
+            {
+                return false;
+            }
+
+            if (target == old)
+            {
+                return true;
+            }
+
+            next = target;
+        }
+
+        return false;
+    }
+
+    internal void Released(int number)
+    {
+        foreach (var other in Group)
+        {
+            if (other == this) continue;
+            lock (other._lock)
+            {
+                if (other.Wanted?.Port == number)
+                {
+                    other.SignalChange();
+                }
+            }
         }
     }
 
@@ -140,7 +202,6 @@ internal sealed class PortListener(Port port, SocketTransportFactory sockets, IL
         await _stopping.CancelAsync();
         await _following;
         await ReplaceAsync(null);
-        port.Open = null;
     }
 
     public async ValueTask DisposeAsync()
@@ -171,14 +232,15 @@ internal sealed class PortListener(Port port, SocketTransportFactory sockets, IL
     private void LookForOtherPrograms()
     {
         var warning = "";
+        IPAddress[] addresses = [];
         if (port.Open is { } open && IsAny(open.Address))
         {
-            var addresses = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
+            addresses = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
                 .Where(other => other.Port == open.Port && !IsAny(other.Address))
-                .Select(other => AddressRange.Normalize(other.Address).ToString()).Distinct().Order().ToList();
-            if (addresses.Count > 0)
+                .Select(other => AddressRange.Normalize(other.Address)).Distinct().OrderBy(address => address.ToString()).ToArray();
+            if (addresses.Length > 0)
             {
-                warning = $"Another program listens on port {open.Port} of {string.Join(" and ", addresses)}. Visitors who use that address reach it instead of the proxy.";
+                warning = $"Another program listens on port {open.Port} of {string.Join(" and ", addresses.AsEnumerable())}. Visitors who use that address reach it instead of the proxy.";
             }
         }
 
@@ -187,6 +249,7 @@ internal sealed class PortListener(Port port, SocketTransportFactory sockets, IL
             log.LogWarning(AppEvents.PortShared, "{Port}: {Problem}", port.Name, warning);
         }
 
+        port.SharedAddresses = addresses;
         port.Warning = warning.Length > 0 ? warning : null;
 
         static bool IsAny(IPAddress address) => address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
@@ -206,14 +269,18 @@ internal sealed class PortListener(Port port, SocketTransportFactory sockets, IL
         if (wanted is null)
         {
             await ReplaceAsync(null);
-            port.Open = null;
             port.Problem = null;
             log.LogInformation(AppEvents.PortOpen, "{Port} is turned off.", port.Name);
             return false;
         }
 
-        // Moving to another address on the same port only works if the old one is closed first.
-        if (old?.Port == wanted.Port)
+        // Release a socket needed by another listener in a swap. Never reclaim its port on failure.
+        if (old is not null && old.Port != wanted.Port && port.IsSwap(old.Port, wanted.Port))
+        {
+            await ReplaceAsync(null);
+            old = null;
+        }
+        else if (old?.Port == wanted.Port)
         {
             await ReplaceAsync(null);
         }
@@ -236,7 +303,6 @@ internal sealed class PortListener(Port port, SocketTransportFactory sockets, IL
             port.Problem = problem;
             if (_current.Listener is null)
             {
-                port.Open = null;
                 await ReopenAsync(old);
 
                 // Trying again would mean closing the old one each time, so leave it until the settings change.
@@ -280,18 +346,19 @@ internal sealed class PortListener(Port port, SocketTransportFactory sockets, IL
         }
 
         await ReplaceAsync(listener, endPoint);
-        port.Open = (IPEndPoint)listener.EndPoint;
     }
 
     private async Task ReplaceAsync(IConnectionListener? listener, IPEndPoint? asked = null)
     {
         var old = _current;
         _current = new Current(listener) { Asked = asked };
+        port.Open = (IPEndPoint?)listener?.EndPoint;
         if (old.Listener is not null)
         {
             // Connections that are already open stay open; only new ones go to the new listener.
             await old.Listener.UnbindAsync();
             await old.Listener.DisposeAsync();
+            port.Released(old.Asked!.Port);
         }
 
         old.Replaced.TrySetResult();

@@ -49,6 +49,7 @@ internal sealed class ProxyApp : IAsyncDisposable
         services.AddSingleton(monitor);
         services.AddSingleton(trafficLog);
         services.AddSingleton(time);
+        services.AddSingleton(https);
         services.AddSingleton<ProxyPipeline>();
         services.AddSingleton<RequestLimit>();
         services.AddSingleton<ServerRetry>();
