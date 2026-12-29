@@ -52,7 +52,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $ServiceName = 'ReverseProxy'
-$NewExe = Join-Path $PSScriptRoot 'ReverseProxy.exe'
+$PackageFolder = $PSScriptRoot
+$NewExe = Join-Path $PackageFolder 'ReverseProxy.exe'
 $ProgramFolder = Join-Path $env:ProgramFiles 'ReverseProxy'
 $Exe = Join-Path $ProgramFolder 'ReverseProxy.exe'
 $IncomingExe = Join-Path $ProgramFolder 'ReverseProxy.new.exe'
@@ -66,11 +67,11 @@ function Stop-Installation([string] $Reason) {
     exit 1
 }
 
-# Runs a Windows tool and stops the installation if the tool reports an error.
+# Throw so the upgrade can restore the old program if a tool fails.
 function Invoke-Tool([string] $Tool, [string[]] $Arguments) {
     $output = & $Tool @Arguments
     if ($LASTEXITCODE -ne 0) {
-        Stop-Installation "$Tool failed: $($output -join ' ')"
+        throw "$Tool failed: $($output -join ' ')"
     }
 }
 
@@ -202,36 +203,111 @@ function Set-AdminPassword {
     }
 }
 
-# Exchanges the program file while the service is stopped. Windows allows renaming even if the program is still running.
-function Switch-Program([string] $From, [string] $KeepAs) {
-    if (Test-Path $Exe) {
-        Move-Item $Exe $KeepAs -Force
-    }
-
-    Move-Item $From $Exe
+function Test-RecoveryNeeded {
+    return $service -or (Test-Path -LiteralPath (Join-Path $DataFolder 'config.last-good.json')) -or
+        (Test-Path -LiteralPath (Join-Path $DataFolder 'backups'))
 }
 
-# Starts the service and waits until the admin page answers.
-function Start-Proxy([int] $Port) {
-    try {
-        Start-Service $ServiceName
+function Get-ProxyVersion([string] $Program) {
+    $version = & $Program version
+    if ($LASTEXITCODE -ne 0 -or "$version" -notmatch '^\d+\.\d+\.\d+$') {
+        throw "Cannot determine the version of $Program. Check the program before installing."
     }
-    catch {
-        Write-Host $_.Exception.Message
-        return $false
-    }
+    return "$version"
+}
 
+# Check ownership before contacting the admin page. The service can run even when a bind failed.
+function Start-Proxy([string] $ExpectedVersion) {
+    Start-Service $ServiceName
     for ($i = 0; $i -lt 30; $i++) {
         try {
-            Invoke-WebRequest "http://localhost:$Port/api/hello" -UseBasicParsing -TimeoutSec 5 | Out-Null
-            return $true
+            $running = Get-CimInstance Win32_Service -Filter "Name = '$ServiceName'"
+            if (!$running -or $running.State -ne 'Running' -or !$running.ProcessId -or $running.PathName.Trim('"') -ne $Exe) {
+                throw 'The expected service is not running.'
+            }
+            $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess $running.ProcessId -ErrorAction SilentlyContinue)
+            foreach ($port in $ports | Where-Object { $_.Number -and $_.Name -notin $busy }) {
+                $addresses = if ($port.Address -eq '*') { '::', '0.0.0.0' } else { $port.Address }
+                if (!($listeners | Where-Object { $_.LocalPort -eq $port.Number -and $_.LocalAddress -in $addresses })) {
+                    throw "The service did not open its $($port.Name) port $($port.Number)."
+                }
+            }
+
+            $hello = Invoke-RestMethod "http://127.0.0.1:$($listen.adminPort)/api/hello" -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0
+            if ($hello.version -ne $ExpectedVersion -or $hello.passwordSet -isnot [bool]) {
+                throw "The admin page did not identify itself as ReverseProxy $ExpectedVersion."
+            }
+            return
         }
         catch {
+            if ($i -eq 29) { throw }
             Start-Sleep -Seconds 1
         }
     }
+}
 
-    return $false
+# Only update the helper scripts and documentation after startup. Keep the previous small files
+# available in case a copy fails, including the renewal script that matches the previous executable.
+function Install-SupportFiles {
+    $previous = @{}
+    try {
+        foreach ($file in 'uninstall.ps1', 'renew-certificate.ps1', 'README.md', 'docs\sync.md') {
+            $target = Join-Path $ProgramFolder $file
+            if (Test-Path -LiteralPath $target) { $previous[$target] = [IO.File]::ReadAllBytes($target) }
+            else { $previous[$target] = $null }
+            Copy-Item -LiteralPath (Join-Path $PackageFolder $file) -Destination $target -Force
+            Unblock-File -LiteralPath $target
+        }
+    }
+    catch {
+        foreach ($target in $previous.Keys) {
+            try {
+                if ($null -eq $previous[$target]) { [IO.File]::Delete($target) }
+                else { [IO.File]::WriteAllBytes($target, $previous[$target]) }
+            }
+            catch { Write-Warning "Restore $target from the previous package. $($_.Exception.Message)" }
+        }
+        throw
+    }
+}
+
+function Install-Program {
+    $next = Get-ProxyVersion $IncomingExe
+    if ($service) { $original = Get-ProxyVersion $Exe }
+    $saved = $false
+    try {
+        if ($service) { Stop-Service $ServiceName }
+        if (Test-Path -LiteralPath $Exe) {
+            Move-Item -LiteralPath $Exe -Destination $PreviousExe -Force
+            $saved = $true
+        }
+        Move-Item -LiteralPath $IncomingExe -Destination $Exe
+        if (!$service) {
+            New-Service $ServiceName -BinaryPathName "`"$Exe`"" -DisplayName 'Reverse proxy' -StartupType Automatic -Description 'Receives web requests and passes them on to the servers behind it.' | Out-Null
+        }
+
+        Invoke-Tool sc.exe 'failure', $ServiceName, 'reset=', '86400', 'actions=', 'restart/5000/restart/30000/restart/60000'
+        Start-Proxy $next
+        Install-SupportFiles
+    }
+    catch {
+        if (!$service) { throw }
+        $problem = $_.Exception.Message
+        try {
+            if ($saved) {
+                Stop-Service $ServiceName
+                if (Test-Path -LiteralPath $Exe) {
+                    Move-Item -LiteralPath $Exe -Destination $IncomingExe -Force
+                }
+                Move-Item -LiteralPath $PreviousExe -Destination $Exe
+            }
+            if ($service.State -eq 'Running') { Start-Proxy $original }
+        }
+        catch {
+            throw "Upgrade failed. $problem Rollback also failed. $($_.Exception.Message) Check $Exe and $PreviousExe before restarting $ServiceName."
+        }
+        throw "Upgrade failed. $problem Restored the previous version $original and service state."
+    }
 }
 
 # --- What is there already? ---
@@ -253,7 +329,10 @@ if ($service -and $service.PathName.Trim('"') -ne $Exe) {
     Stop-Installation "There already is a service called $ServiceName that belongs to another program: $($service.PathName)"
 }
 
-$hasConfig = Test-Path $ConfigFile
+$hasConfig = Test-Path -LiteralPath $ConfigFile
+if (!$hasConfig -and (Test-RecoveryNeeded)) {
+    Stop-Installation "Missing $ConfigFile. Restore the last good settings or a backup before upgrading. Nothing was changed."
+}
 if ($hasConfig) {
     $settings = & $NewExe show
     if ($LASTEXITCODE -ne 0) {
@@ -277,6 +356,9 @@ $ports = @(
     [pscustomobject] @{ Name = 'HTTP'; Number = $listen.httpPort; Address = $listen.address }
     [pscustomobject] @{ Name = 'HTTPS'; Number = $listen.httpsPort; Address = $listen.address }
     [pscustomobject] @{ Name = 'admin page'; Number = $listen.adminPort; Address = '127.0.0.1' }
+    if ([System.Net.Sockets.Socket]::OSSupportsIPv6) {
+        [pscustomobject] @{ Name = 'IPv6 admin page'; Number = $listen.adminPort; Address = '::1' }
+    }
 )
 $busy = @()
 foreach ($port in $ports | Where-Object { $_.Number }) {
@@ -292,7 +374,7 @@ foreach ($port in $ports | Where-Object { $_.Number }) {
 
 # An update can go ahead without a port that the proxy didn't have before either. Only the admin page must work,
 # because it shows whether the new version does.
-if ($busy.Count -gt 0 -and ($CheckPorts -or -not $service -or 'admin page' -in $busy)) {
+if ($busy.Count -gt 0 -and ($CheckPorts -or -not $service -or 'admin page' -in $busy -or 'IPv6 admin page' -in $busy)) {
     Write-Host @"
 
 Nothing was installed or changed. What you can do:
@@ -346,27 +428,17 @@ New-Item $ProgramFolder -ItemType Directory -Force | Out-Null
 Copy-Item $NewExe $IncomingExe -Force
 Unblock-File $IncomingExe
 New-Item (Join-Path $ProgramFolder 'docs') -ItemType Directory -Force | Out-Null
-foreach ($file in 'uninstall.ps1', 'renew-certificate.ps1', 'README.md', 'docs\sync.md') {
-    Copy-Item (Join-Path $PSScriptRoot $file) (Join-Path $ProgramFolder $file) -Force
-    Unblock-File (Join-Path $ProgramFolder $file)
-}
 
 if (-not (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$ServiceName")) {
     New-EventLog -LogName Application -Source $ServiceName
 }
 
-if ($service) {
-    Stop-Service $ServiceName
+try {
+    Install-Program
 }
-
-Switch-Program -From $IncomingExe -KeepAs $PreviousExe
-if (-not $service) {
-    # It runs as the system account, because only that can read the keys of all certificates, also after each renewal.
-    New-Service $ServiceName -BinaryPathName "`"$Exe`"" -DisplayName 'Reverse proxy' -StartupType Automatic -Description 'Receives web requests and passes them on to the servers behind it.' | Out-Null
+catch {
+    Stop-Installation "$($_.Exception.Message) See Windows Logs, Application in Event Viewer (ReverseProxy or .NET Runtime)."
 }
-
-# Windows restarts the service if it ever crashes: after 5 seconds, then 30, then 60.
-Invoke-Tool sc.exe 'failure', $ServiceName, 'reset=', '86400', 'actions=', 'restart/5000/restart/30000/restart/60000'
 
 try {
     if (-not (Get-NetFirewallRule -Name $ServiceName -ErrorAction SilentlyContinue)) {
@@ -376,19 +448,6 @@ try {
 }
 catch {
     Write-Warning "The Windows firewall could not be set up: $($_.Exception.Message) If a firewall is active on this server, open the ports there."
-}
-
-if (-not (Start-Proxy $listen.adminPort)) {
-    $where = 'Event Viewer shows the reason: Windows Logs, Application, source ReverseProxy or .NET Runtime.'
-    if ($service -and (Test-Path $PreviousExe)) {
-        Stop-Service $ServiceName -ErrorAction SilentlyContinue
-        Switch-Program -From $PreviousExe -KeepAs $IncomingExe
-        if (Start-Proxy $listen.adminPort) {
-            Stop-Installation "The new version did not start, so the previous one is running again. $where"
-        }
-    }
-
-    Stop-Installation "The service does not start. $where"
 }
 
 Write-Host ''

@@ -31,6 +31,21 @@ public sealed class CertificateTests : IDisposable
     }
 
     [Fact]
+    public void Enrollment_tracks_the_runtime_choice_for_the_exact_name_only()
+    {
+        var name = $"www.{_domain}";
+        _store.Add([$"*.{_domain}"]);
+        _store.Add([name], forServers: false);
+        using var catalog = Open();
+        Assert.Null(CommandLine.ExactCertificateThumbprint(catalog, name));
+
+        _store.Add([name], daysAgo: 300, daysLeft: 90);
+        var selected = _store.Add([name], daysAgo: 60, daysLeft: 1);
+        catalog.Refresh();
+        Assert.Equal(selected.Thumbprint, CommandLine.ExactCertificateThumbprint(catalog, name.ToUpperInvariant()));
+    }
+
+    [Fact]
     public void A_renewed_certificate_takes_over_and_removing_it_goes_back()
     {
         var old = _store.Add([_domain], daysAgo: 300, daysLeft: 20);
