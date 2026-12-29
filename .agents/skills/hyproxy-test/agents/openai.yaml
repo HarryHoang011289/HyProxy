@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyProxy Verification"
+  short_description: "Run HyProxy checks and diagnose test failures"
+  default_prompt: "Use $hyproxy-test to run the full verification suite and report failures and platform skips."

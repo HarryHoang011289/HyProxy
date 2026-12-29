@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyProxy Code Review"
+  short_description: "Review HyProxy changes for regressions and operational risk"
+  default_prompt: "Use $hyproxy-review to review this branch against its base and prioritize concrete regressions."

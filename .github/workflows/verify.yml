@@ -20,18 +20,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: dotnet test ReverseProxy.slnx -c Release --nologo
-      - run: node --test tests/ui/site-edit.test.mjs
-      - run: ./tests/scripts/renew-certificate.tests.ps1
-        shell: powershell
-      - run: python -m pip install -r tests/ui/requirements.txt
-      - run: python tests/ui/smoke.py
-      - run: dotnet publish src/ReverseProxy -c Release -r win-x64 -o dist/ReverseProxy
-      - name: Check Windows release
-        run: |
-          Copy-Item scripts/*.ps1, README.md dist/ReverseProxy
-          Copy-Item docs dist/ReverseProxy -Recurse -Force
-          ./dist/ReverseProxy/ReverseProxy.exe version
+      - name: Install test dependencies
+        run: python -m pip install -r tests/ui/requirements.txt -r tests/skills/requirements.txt
+      - name: Check project skills, metadata and links
+        run: python tests/skills/validate.py
+      - name: Run Windows verification
+        run: pwsh -NoProfile -File .agents/skills/hyproxy-test/scripts/verify.ps1
+      - name: Build and verify the Windows distribution
+        run: pwsh -NoProfile -File .agents/skills/hyproxy-release/scripts/package.ps1
 
   linux-connect-timeout:
     runs-on: ubuntu-latest
@@ -41,4 +37,4 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet test ReverseProxy.slnx -c Release --filter FullyQualifiedName~A_server_that_does_not_even_refuse_the_connection
+      - run: pwsh -NoProfile -File .agents/skills/hyproxy-test/scripts/verify.ps1 -Suite LinuxTimeout

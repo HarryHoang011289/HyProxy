@@ -1,0 +1,111 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+Build the Windows distribution in isolation and verify its ZIP and checksum.
+#>
+[CmdletBinding()]
+param(
+    [ValidateNotNullOrEmpty()][string]$OutputDirectory,
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$ExpectedVersion
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows) { throw 'Run on Windows to verify the published executable.' }
+
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../../..')).ProviderPath
+$props = [xml](Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw)
+$version = $props.Project.PropertyGroup.Version
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a three-part Version in Directory.Build.props.' }
+if ($ExpectedVersion -and $ExpectedVersion -ne $version) {
+    throw "Requested $ExpectedVersion but Directory.Build.props specifies $version."
+}
+
+$destination = if ($OutputDirectory) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+} else {
+    Join-Path $root 'dist'
+}
+$name = "HyProxy-$version-win-x64.zip"
+$id = [guid]::NewGuid().ToString('N')
+if ((Test-Path -LiteralPath (Join-Path $destination $name)) -or
+    (Test-Path -LiteralPath (Join-Path $destination "$name.sha256"))) {
+    $destination = Join-Path $destination "build-$id"
+}
+
+$scratch = Join-Path $root "obj/hyproxy-package-$id"
+$publish = Join-Path $scratch 'publish'
+$project = Join-Path $root 'src/ReverseProxy/ReverseProxy.csproj'
+try {
+    & dotnet publish $project -c Release -r win-x64 --artifacts-path (Join-Path $scratch 'build') -o $publish --nologo | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)." }
+    $files = @(Get-ChildItem -LiteralPath $publish -Force)
+    if ($files.Count -ne 1 -or $files[0].Name -cne 'ReverseProxy.exe' -or $files[0].PSIsContainer) {
+        throw "Expected one self-contained ReverseProxy.exe in $publish."
+    }
+    $exe = $files[0].FullName
+    $actual = & $exe version
+    if ($LASTEXITCODE -ne 0 -or "$actual" -cne $version) {
+        throw "Expected executable version $version but received '$actual'."
+    }
+
+    # Keep the installer at ZIP root and the guide at its README-relative path.
+    $contents = [ordered]@{
+        'ReverseProxy.exe'      = $exe
+        'install.ps1'           = Join-Path $root 'scripts/install.ps1'
+        'uninstall.ps1'         = Join-Path $root 'scripts/uninstall.ps1'
+        'renew-certificate.ps1' = Join-Path $root 'scripts/renew-certificate.ps1'
+        'README.md'             = Join-Path $root 'README.md'
+        'docs/sync.md'          = Join-Path $root 'docs/sync.md'
+    }
+    $zipPath = Join-Path $scratch $name
+    $zip = [IO.Compression.ZipFile]::Open($zipPath, 'Create')
+    try {
+        foreach ($entry in $contents.GetEnumerator()) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key, 'Fastest')
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        if ($zip.Entries.Count -ne $contents.Count) { throw 'Unexpected ZIP entry count.' }
+        foreach ($item in $contents.GetEnumerator()) {
+            $entry = $zip.GetEntry($item.Key)
+            if (!$entry -or !$entry.Length) { throw "Missing or empty ZIP entry $($item.Key)." }
+            $stream = $entry.Open()
+            try {
+                $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+            } finally {
+                $stream.Dispose()
+            }
+            if ($actual -ne (Get-FileHash -LiteralPath $item.Value -Algorithm SHA256).Hash) {
+                throw "ZIP verification failed for $($item.Key)."
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath "$zipPath.sha256" -Value "$hash  $name" -Encoding ascii
+    [void][IO.Directory]::CreateDirectory($destination)
+    $archive = Join-Path $destination $name
+    [IO.File]::Move($zipPath, $archive)
+    [IO.File]::Move("$zipPath.sha256", "$archive.sha256")
+    [pscustomobject]@{
+        Version = $version
+        Archive = $archive
+        Bytes = (Get-Item -LiteralPath $archive).Length
+        Checksum = "$archive.sha256"
+        SHA256 = $hash
+    }
+} finally {
+    if (Test-Path -LiteralPath $scratch -PathType Container) {
+        $resolved = (Resolve-Path -LiteralPath $scratch).ProviderPath
+        if ($resolved -eq (Join-Path $root "obj/hyproxy-package-$id")) {
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+        }
+    }
+}

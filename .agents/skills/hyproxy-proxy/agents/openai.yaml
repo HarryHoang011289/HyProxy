@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyProxy Request Handling"
+  short_description: "Change YARP routing, forwarding and failover"
+  default_prompt: "Use $hyproxy-proxy to add weighted round-robin balancing and test how it handles a failed backend."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "HyProxy Feature Development"
+  short_description: "Build a HyProxy feature across the affected layers"
+  default_prompt: "Use $hyproxy-feature to implement per-site maintenance mode with a configurable message."
