@@ -49,6 +49,20 @@ try {
         throw "Expected executable version $version but received '$actual'."
     }
 
+    # Exercise the installer's CLI contract with the actual single-file build, without starting a service.
+    $data = Join-Path $scratch 'test-data'
+    & $exe init --data $data --address 127.0.0.1 --http-port 18080 --https-port 0 --admin-port 19900 | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'The packaged executable could not initialize an isolated data folder.' }
+    & $exe check --data $data | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'The packaged executable rejected its initial settings.' }
+    $settings = & $exe show --data $data
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot read settings from the packaged executable.' }
+    $listen = ($settings -join "`n" | ConvertFrom-Json).listen
+    if ($listen.address -ne '127.0.0.1' -or $listen.httpPort -ne 18080 -or
+        $null -ne $listen.httpsPort -or $listen.adminPort -ne 19900) {
+        throw 'The packaged executable did not preserve the requested listener settings.'
+    }
+
     # Keep the installer at ZIP root and the guide at its README-relative path.
     $contents = [ordered]@{
         'ReverseProxy.exe'      = $exe

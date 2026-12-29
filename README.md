@@ -90,7 +90,7 @@ The servers see the proxy's address as the client. The visitor's real address is
 
 In *Sites → Edit → More settings*, set *Requests per minute per client IP*. Zero (the default) disables limiting. Counts use fixed UTC minutes on each proxy. A client over its limit gets HTTP 429 with `Retry-After`. Clients behind the same NAT share a quota. Backend retries count once. At 100,000 distinct limited site and client pairs in a minute, new pairs must wait until the next minute.
 
-Set request headers sent to backends and response headers returned to visitors, one per line, such as `X-Office: London`. Each replaces the existing value. Use printable ASCII. Transport, forwarding and authentication headers are reserved. These settings apply to proxied traffic. Keep secrets out of headers because the settings appear in exports, backups and synchronized files.
+Set request headers sent to backends and response headers returned to visitors, one per line, such as `X-Office: London`. Each replaces the existing value. Use printable ASCII. Transport, forwarding and authentication headers are reserved. Configured request headers also go to automatic and manual health checks. Keep secrets out of headers because the settings appear in exports, backups and synchronized files.
 
 These are optional properties of each site in `config.json`. Existing sites start with no limit and no custom headers.
 
@@ -114,6 +114,8 @@ Set-Location 'C:\Program Files\ReverseProxy'
 Replace the example name and template with values approved by your certificate administrator. To automate, run the same command without `-WhatIf` daily in Windows Task Scheduler for each approved name, under an identity authorized to enroll into the machine store. Use a protected installation directory. The installer leaves scheduling off. Remove any scheduled invocation before uninstalling.
 
 The script uses [Windows Get-Certificate](https://learn.microsoft.com/en-us/powershell/module/pki/get-certificate?view=windowsserver2025-ps). It checks exact DNS names, resumes a matching pending request and requests a replacement within 30 days of expiration or the last quarter of the lifetime, whichever is shorter. It leaves older certificates in place. Check trust and key access in *Certificates*. For public ACME or wildcard certificates, continue using your existing issuer and import workflow.
+
+Keep the script beside its matching executable. It calls `ReverseProxy.exe certificate --host intranet.example.com` to check which usable exact-name certificate the proxy selects, preferring trusted chains and then newer issues. Run it with the same machine-store key access as the service. A wildcard alone does not suppress enrollment. If the selected certificate differs from the one just issued, the script reports the mismatch for review.
 
 ## Sites with Windows sign-in
 
@@ -142,11 +144,14 @@ If visitors reach the proxy through a firewall or router that replaces their add
 
 **Rules** block or allow requests by client, site, path or server. They are checked from top to bottom, and the first match decides. Whatever no rule matches is allowed. *Try it out* on the same page shows what would happen to a request.
 
+When editing shared servers, review the listed changes to rule coverage before saving. A rule can still cover one site while losing another that moved to a new server. Cancel and adjust your rules first if the proposed coverage is wrong. If another administrator changes the same settings, reopen the editor to review the latest values.
+
 ## Several servers for one site
 
 List all of them in the site's settings and choose how to share the requests: each server in turn, the least busy one, or the first one that is up, with the others as standbys.
 
-- The proxy checks one page on every server every 10 seconds. Two failed checks in a row take a server out of use until it answers again. You can choose the page and the interval.
+- By default, the proxy checks one page on every enabled server every 10 seconds. Automatic checks and *Test* use the first non-wildcard site name. They use the server address instead if there is no such name or forwarding the original host is off. Status codes below 500 count as up unless you require a 200–299 response. *Test* also warns about unsupported Windows sign-in.
+- The first result after startup or a change of probe settings takes effect immediately. After that, two failed checks in a row mark a working server down. If all enabled servers appear unhealthy, the proxy still tries servers allowed by the access rules.
 - If a server can't be reached, the request goes to another one, and the visitor only notices a short delay. If a server breaks off before it has answered, only requests that just read something are repeated, so no order is placed twice.
 - For maintenance, switch a server off in the site's settings. Requests that are already running finish normally.
 
@@ -165,8 +170,16 @@ In Excel, open the files with *Data*, *From Text/CSV*. If Excel refuses today's 
 - **Settings → Configuration history** exports JSON and restores or imports a full set of settings, including ports. Review the file first. A stale replacement is rejected. The previous file is backed up locally. Credentials, certificates, audit and traffic data are excluded. Back up `admin-password.json`, `admin-accounts.json` and `admin-audit.json` separately with administrator-only access.
 - **Multiple servers** can share settings using one publisher and read-only followers. See [synchronization setup](docs/sync.md). Each machine keeps local ports, certificates, credentials and counters. The default is standalone.
 - **Reloads** keep requests already forwarding on their chosen settings. A request caught between routing versions can briefly receive HTTP 503. Check *Events* if that persists.
+- **Settings** shows configured and active ports separately. When a replacement port is busy, the proxy can keep its previous listener. HTTPS redirects follow the active listener on the incoming address. If none is available, visitors receive HTTP 503. Swapping ports can briefly interrupt new connections.
 
 Before upgrading, keep a copy of your old settings with the previous executable. Older releases reject new JSON fields, so use the matching backup if you roll back.
+
+### Upgrade and recovery
+
+1. Check for duplicate JSON properties and site paths with empty segments, semicolons or trailing dots. The new validator rejects these. Correct them before upgrading. No new settings fields are required.
+2. If `config.json` is missing on an existing installation, restore a reviewed copy from `config.last-good.json` or `backups` in `C:\ProgramData\ReverseProxy`. Verify local ports and run `ReverseProxy.exe check`. A running publisher keeps its last valid settings and pauses publication until repaired. A follower without any usable local copy needs restored listener settings and a restart. Initialize local settings on each machine before enabling synchronization.
+3. Run the new installer. It checks the service process, listener ownership and admin version. Public ports already unavailable before an upgrade can remain unavailable. If replacement or startup fails, the installer attempts to restore the previous executable, helper files and service state.
+4. If automatic rollback also fails, keep the service stopped while checking the Application event log and the installed files. Restore the previous package (including the matching renewal script) and verified settings. Check `ReverseProxy.previous.exe` in the program folder if the old binary has been moved. Run `ReverseProxy.exe check` before starting the service, then verify the ports in *Settings*.
 
 ## Everyday tasks
 
@@ -264,9 +277,19 @@ python tests/skills/validate.py
 pwsh -NoProfile -File .agents/skills/hyproxy-test/scripts/verify.ps1
 ```
 
-The verification script runs Release tests, Node tests, PowerShell tests and an Edge smoke test against a temporary loopback service. The PowerShell tests use an isolated data folder and test doubles for certificate enrollment. To focus on one area, append `-Suite JavaScript`, `-Suite Browser`, `-Suite PowerShell` or `-Suite DotNet -Filter 'FullyQualifiedName~RoutingTests'`. CI runs `-Suite LinuxTimeout` separately on Linux for the TCP backlog test that Windows skips.
+The verification script runs Release tests, Node tests, PowerShell tests and an Edge smoke test against a temporary loopback service. The PowerShell tests simulate upgrade and rollback failures and certificate enrollment using isolated folders and test doubles. To focus on one area, append `-Suite JavaScript`, `-Suite Browser`, `-Suite PowerShell` or `-Suite DotNet -Filter 'FullyQualifiedName~RoutingTests'`. CI runs `-Suite LinuxTimeout` separately on Linux for the TCP backlog test that Windows skips.
 
-To build a checked ZIP and SHA-256 file in `dist`, run the following from the source checkout. The script derives the version from `Directory.Build.props`, checks the executable and verifies each ZIP entry. It preserves existing packages.
+The suite includes a short four-client loopback run that checks request and response headers across repeated settings changes. To measure a longer run in isolation, set `HYPROXY_LOAD_SECONDS` to 3–300 seconds.
+
+```powershell
+$env:HYPROXY_LOAD_SECONDS = '30'
+dotnet test ReverseProxy.slnx -c Release --filter 'FullyQualifiedName~TrafficReloadTests' --logger 'console;verbosity=detailed'
+Remove-Item Env:HYPROXY_LOAD_SECONDS
+```
+
+Compare runs on the same machine. The report separates successful requests from reload responses (HTTP 503) and gives successful requests per second, median and 95th percentile latency (capped at one second) and sampled working set. Memory includes the test host, clients and backend. This test disables CSV logging.
+
+To build a checked ZIP and SHA-256 file in `dist`, run the following from the source checkout. The script derives the version from `Directory.Build.props`, runs `version`, `init`, `check` and `show` on the packaged executable with isolated settings and verifies each ZIP entry. It preserves existing packages.
 
 ```powershell
 pwsh -NoProfile -File .agents/skills/hyproxy-release/scripts/package.ps1

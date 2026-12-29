@@ -17,7 +17,8 @@ pwsh -NoProfile -File $verify
 
 - For .NET changes, select a matching class from `tests/ReverseProxy.Tests`. Omit `-Filter` for the full .NET suite. A test run with no passing cases fails even if VSTest returns success.
 - For rule edits and polling races use `-Suite JavaScript`. For navigation, session or form changes use `-Suite Browser`. The latter rebuilds the embedded assets and launches an isolated Edge session against a temporary proxy.
-- For certificate enrollment logic or the diagnostic helper use `-Suite PowerShell`. Windows PowerShell runs the tests with a fake enrollment provider and an offline folder. Never point a fixture at production data.
+- For installation, certificate enrollment or the diagnostic helper use `-Suite PowerShell`. Windows PowerShell injects upgrade failures and uses mock service and enrollment providers and an offline folder. Never point a fixture at production data.
+- For reload and performance checks run `TrafficReloadTests` in isolation. The README development checks describe `HYPROXY_LOAD_SECONDS` and detailed output. Report successful throughput, 503 count, latency and sampled test-process memory separately.
 - For full verification run without arguments on Windows. See [development prerequisites](../../../README.md#development-checks). The script stops at the first failing suite. Run independent suites separately when needed.
 - Windows skips the TCP backlog timeout case. Use `-Suite LinuxTimeout` on Linux or verify the `linux-connect-timeout` job on the same GitHub commit before claiming full coverage. For release packaging see `$hyproxy-release`.
 
