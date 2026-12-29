@@ -38,14 +38,13 @@ export const title = 'Traffic';
 export function open(page) {
   const chart = trafficChart();
   const countries = countryTotals();
-  const metrics = h('p', { class: 'quiet-text' });
-  const period = h('select', { 'aria-label': 'Chart period', onchange: updateChart },
-    h('option', { value: 'live' }, '10 minutes'),
-    h('option', { value: 'hour' }, '1 hour'),
-    h('option', { value: 'day' }, '24 hours'));
-  const inProgress = h('span', { class: 'quiet-text' });
+  const metrics = h('div', { class: 'metrics' });
+  const ranges = { live: '10 minutes', hour: '1 hour', day: '24 hours' };
+  const period = h('fieldset', { class: 'period', 'aria-label': 'Chart period', onchange: updateChart },
+    Object.entries(ranges).map(([value, label]) => h('label', {},
+      h('input', { type: 'radio', name: 'period', value, checked: value === 'live' }), h('span', {}, label))));
   const body = h('tbody');
-  const nothing = h('p', { class: 'empty' });
+  const nothing = h('div', { class: 'empty' });
   const search = h('input', { type: 'search', placeholder: 'Client, address or server', 'aria-label': 'Find requests', oninput: redraw });
   const kind = h('select', { 'aria-label': 'Which requests', onchange: redraw },
     h('option', { value: 'all' }, 'All requests'), h('option', { value: 'failed' }, 'Only failed'), h('option', { value: 'blocked' }, 'Only blocked'));
@@ -64,18 +63,19 @@ export function open(page) {
     website.value = selectedSite;
     country.value = selectedCountry;
   });
-  const pause = h('button', { type: 'button', 'aria-pressed': 'false', onclick: togglePause }, 'Pause');
-  const steps = h('div');
+  const pause = h('button', { type: 'button', 'aria-pressed': 'false', onclick: togglePause }, icon('pause'), 'Pause');
+  const steps = firstSteps();
   let paused = null;
   let newest = 0;
   let started = state.live.started;
 
   fill(page,
-    h('header', {}, h('h1', {}, title)),
+    h('header', {}, h('h1', {}, title), period),
     steps,
-    h('section', {}, h('header', {}, h('h2', {}, 'Requests'), inProgress, period), chart.legend, chart.parts, metrics, countries.element),
-    h('section', {},
-      h('header', {}, h('h2', {}, 'Latest requests'), h('div', { class: 'toolbar' }, search, kind, pause)),
+    h('section', { class: 'activity', 'aria-label': 'Requests' }, chart.legend, chart.picture, metrics, chart.details, countries.element),
+    h('section', { class: 'latest' },
+      h('header', {}, h('h2', {}, 'Latest requests'),
+        h('div', { class: 'toolbar' }, h('div', { class: 'search' }, icon('search'), search), kind, pause)),
       h('div', { class: 'traffic-filters' }, website, country, reason),
       h('div', { class: 'table' }, h('table', { class: 'requests' },
         h('thead', {}, h('tr', {},
@@ -119,12 +119,16 @@ export function open(page) {
 
   function describeNothing() {
     nothing.hidden = body.children.length > 0;
-    nothing.textContent = (paused ?? state.requests).length === 0 ? 'No requests yet. They appear here as they happen.' : 'None of the latest requests match.';
+    if (!nothing.hidden) {
+      const empty = (paused ?? state.requests).length === 0;
+      fill(nothing, icon(empty ? 'tray' : 'search'), h('h3', {}, empty ? 'No requests yet' : 'No matching requests'),
+        empty ? 'Incoming requests will appear here.' : 'Try another search or change the filter.');
+    }
   }
 
   function togglePause() {
     paused = paused ? null : state.requests;
-    pause.textContent = paused ? 'Continue' : 'Pause';
+    fill(pause, paused ? icon('play') : icon('pause'), paused ? 'Continue' : 'Pause');
     pause.setAttribute('aria-pressed', String(Boolean(paused)));
     if (!paused) {
       redraw();
@@ -132,24 +136,23 @@ export function open(page) {
   }
 
   function updateChart() {
-    const data = state.live.metrics[period.value];
-    chart.update(data?.counts ?? state.live.history);
-    countries.update([period.selectedOptions[0].textContent, data?.countries ?? []]);
+    const range = period.querySelector(':checked').value;
+    const data = state.live.metrics[range];
+    chart.update(data?.counts ?? state.live.history, state.live.inProgress);
+    countries.update([ranges[range], data?.countries ?? []]);
     metrics.hidden = !data?.counts;
     if (data?.counts) {
-      metrics.textContent = [
-        count(data.requests, 'HTTP request'),
-        'Mean duration ' + formatDuration(data.meanMilliseconds),
-        formatBytes(data.bytes) + ' transferred',
-        'History since service start, including the current interval',
-      ].join(' · ');
+      fill(metrics,
+        h('strong', {}, count(data.requests, 'HTTP request')),
+        h('span', {}, 'Mean duration ', h('strong', {}, formatDuration(data.meanMilliseconds))),
+        h('span', {}, h('strong', {}, formatBytes(data.bytes)), ' transferred'),
+        h('span', {}, 'History since service start, including the current interval'));
     }
   }
 
   function update() {
-    fill(steps, state.config.sites.length === 0 && firstSteps());
+    steps.hidden = state.config.sites.length > 0;
     updateChart();
-    inProgress.textContent = `${count(state.live.inProgress, 'request')} in progress now`;
     const latest = state.requests[0]?.id ?? 0;
     if (paused) {
       return;
@@ -205,13 +208,13 @@ function row(request) {
   const detail = request.denialReason === 'accessRule' || request.blockedByRule ? `By the rule "${request.detail}"` : request.detail;
   const size = request.received + request.sent;
   return h('tr', { 'data-id': request.id },
-    h('td', {}, formatTime(new Date(request.time))),
-    h('td', { title: request.client }, request.client, h('span', { class: 'detail' }, locationName(request.country))),
-    h('td', { title: address }, address, detail !== '' && h('span', { class: 'detail' }, detail)),
-    h('td', {}, picture === null ? text : h('span', { class: 'with-icon' }, icon(picture), text),
+    h('td', { class: 'time' }, formatTime(new Date(request.time))),
+    h('td', { class: 'client', title: request.client }, request.client, h('span', { class: 'detail' }, locationName(request.country))),
+    h('td', { class: 'address', title: address }, address, detail !== '' && h('span', { class: 'detail' }, detail)),
+    h('td', { class: 'result' }, picture === null ? text : h('span', { class: 'with-icon' }, icon(picture), text),
       request.denialReason && request.denialReason !== 'rateLimit' && h('span', { class: 'detail' }, denials[request.denialReason])),
-    h('td', { title: request.server }, request.site || '—',
+    h('td', { class: 'server', title: request.server }, request.site || '—',
       request.server && h('span', { class: 'detail' }, request.server.replace(/^http:\/\//, ''))),
-    h('td', { class: 'number', title: `${count(request.received, 'byte')} received from the client, ${count(request.sent, 'byte')} sent` }, request.method === '' ? '' : formatBytes(size)),
-    h('td', { class: 'number' }, request.method === '' ? '' : formatDuration(request.milliseconds)));
+    h('td', { class: 'number size', title: `${count(request.received, 'byte')} received from the client, ${count(request.sent, 'byte')} sent` }, request.method === '' ? '' : formatBytes(size)),
+    h('td', { class: 'number took' }, request.method === '' ? '' : formatDuration(request.milliseconds)));
 }

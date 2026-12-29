@@ -39,7 +39,7 @@ export function open(page) {
 
   const draw = drawWhenChanged(({ sites, listen, globalCountries }) => {
     activity = new Map();
-    fill(list, sites.length === 0 && firstSteps(),
+    fill(list, sites.length === 0 && firstSteps(true),
       sites.map((site, index) => describe(site, listen, globalCountries, activity, () => editSite(index))));
   });
 
@@ -70,13 +70,16 @@ export function open(page) {
 }
 
 /** What to do right after the installation. */
-export function firstSteps() {
+export function firstSteps(onSitesPage = false) {
   return h('section', {},
     h('h2', {}, 'Publish your first site'),
-    h('ol', { class: 'steps' },
-      h('li', {}, 'On the ', h('a', { href: '#sites' }, 'Sites'), ' page, add the name visitors type into their browser and the server the site runs on.'),
-      h('li', {}, 'On the ', h('a', { href: '#access' }, 'Access'), ' page, allow the addresses your visitors come from. A new installation only lets this server itself connect.'),
-      h('li', {}, 'In DNS, point the name of the site to this server.')));
+    h('ol', { class: 'setup' },
+      h('li', {}, onSitesPage ? h('strong', {}, 'Choose Add site') : h('a', { href: '#sites' }, 'Open Sites'),
+        h('p', {}, 'Enter the host name visitors use and the address of the server behind it.')),
+      h('li', {}, h('a', { href: '#access' }, 'Allow access'),
+        h('p', {}, 'Allow your visitors’ IP addresses. By default, only this server can connect.')),
+      h('li', {}, h('strong', {}, 'Update DNS'),
+        h('p', {}, 'Point the site’s host name to this proxy server.'))));
 }
 
 function describe(site, listen, globalCountries, activity, onEdit) {

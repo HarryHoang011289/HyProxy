@@ -15,20 +15,23 @@ const series = [
 export function trafficChart() {
   const picture = svg('svg', { role: 'img', tabindex: '0' });
   const tooltip = h('div', { class: 'tooltip', role: 'status', hidden: true });
-  const legend = h('div', { class: 'legend' });
+  const legend = h('dl', { class: 'legend' });
   const table = h('div', { class: 'table' });
   const details = h('details', { ontoggle: drawTable }, h('summary', {}, 'Show as table'), table);
-  const chart = h('figure', { class: 'chart' }, picture, tooltip);
+  const empty = h('figcaption', {}, 'No traffic in this period');
+  const chart = h('figure', { class: 'chart' }, picture, empty, tooltip);
   let history = [];
   let selected = null;
   let seconds = 10;
   let geometry = null;
 
-  function drawLegend() {
-    fill(legend, series.map(({ key, label }) => h('span', { class: 'with-icon' },
-      key === 'failed' ? icon('error') : h('span', { class: `swatch ${key}` }),
-      h('span', { class: 'quiet-text' }, label),
-      h('strong', {}, formatNumber(history.reduce((sum, slice) => sum + slice[key], 0))))));
+  function drawLegend(inProgress) {
+    function metric(key, label, value) {
+      return h('div', { class: key }, h('dt', {}, icon(key === 'failed' ? 'error' : key), label), h('dd', {}, formatNumber(value)));
+    }
+    fill(legend,
+      series.map(({ key, label }) => metric(key, label, history.reduce((sum, slice) => sum + slice[key], 0))),
+      metric('traffic', 'In progress now', inProgress));
   }
 
   function draw() {
@@ -43,13 +46,15 @@ export function trafficChart() {
     const y = value => margin.top + plotHeight * (1 - value / top);
     geometry = { step, width };
 
-    const ticks = top < 4 ? Array.from({ length: top + 1 }, (_, i) => i) : [0, top / 2, top];
+    const lines = top % 4 === 0 ? 4 : top === 1 ? 1 : 2;
+    const ticks = Array.from({ length: lines + 1 }, (_, i) => i * top / lines);
+    const labelStep = (seconds === 900 ? 16 : 12) * (width < 420 ? 2 : 1);
     fill(picture,
       ticks.map(tick => [
         svg('line', { class: tick === 0 ? 'axis' : 'grid', x1: margin.left, x2: width - margin.right, y1: crisp(y(tick)), y2: crisp(y(tick)) }),
         svg('text', { x: margin.left - 8, y: y(tick) + 4, 'text-anchor': 'end' }, formatNumber(tick)),
       ]),
-      history.map((slice, i) => slice.start % (seconds * (seconds === 900 ? 16 : 12)) === 0 && i > 1 && i < history.length - 1
+      history.map((slice, i) => slice.start % (seconds * labelStep) === 0 && i * step > 12 && (history.length - i) * step > 16
         && svg('text', { x: margin.left + step * i, y: height - 6, 'text-anchor': 'middle' }, formatClock(new Date(slice.start * 1000), false))),
       selected !== null && svg('rect', { class: 'band', x: margin.left + step * selected, y: margin.top, width: step, height: plotHeight }),
       history.map((slice, i) => column(slice, margin.left + step * i + (step - thickness) / 2, thickness, top)));
@@ -76,7 +81,7 @@ export function trafficChart() {
       [...series].reverse().map(({ key, label }) => h('div', {}, h('span', { class: `key ${key}` }), h('strong', {}, formatNumber(slice[key])), h('span', { class: 'quiet-text' }, label))));
     const center = margin.left + geometry.step * (selected + 0.5);
     const right = center + 14 + tooltip.offsetWidth <= geometry.width;
-    tooltip.style.left = `${right ? center + 14 : center - 14 - tooltip.offsetWidth}px`;
+    tooltip.style.left = `${right ? center + 14 : Math.max(0, center - 14 - tooltip.offsetWidth)}px`;
   }
 
   function drawTable() {
@@ -105,18 +110,20 @@ export function trafficChart() {
 
   return {
     legend,
-    parts: [chart, details],
-    update(newHistory) {
+    picture: chart,
+    details,
+    update(newHistory, inProgress) {
       const interval = newHistory[1].start - newHistory[0].start;
       if (interval !== seconds) selected = null;
       seconds = interval;
       const moved = history.length > 0 ? (newHistory[0].start - history[0].start) / seconds : 0;
       history = newHistory;
+      empty.hidden = history.some(slice => total(slice) > 0);
       if (selected !== null) {
         selected = selected - moved >= 0 && selected - moved < history.length ? selected - moved : null;
       }
 
-      drawLegend();
+      drawLegend(inProgress);
       draw();
       drawTooltip();
       drawTable();

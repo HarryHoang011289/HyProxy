@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x2=".9" y2=".45">
+      <stop stop-color="#89cafa"/>
+      <stop offset=".43" stop-color="#d8f3ff"/>
+      <stop offset=".75" stop-color="#e4e2ff"/>
+      <stop offset="1" stop-color="#b3afff"/>
+    </linearGradient>
+    <radialGradient id="pearl" cx=".75" cy=".12" r=".68">
+      <stop stop-color="#fff6f9"/>
+      <stop offset=".48" stop-color="#ffeafa" stop-opacity=".54"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ice" x1=".22" y1=".16" x2=".35" y2=".88">
+      <stop stop-color="#eafdff" stop-opacity=".1"/>
+      <stop offset=".5" stop-color="#f4ffff" stop-opacity=".86"/>
+      <stop offset=".76" stop-color="#9ae4ff"/>
+      <stop offset="1" stop-color="#579aff"/>
+    </linearGradient>
+    <linearGradient id="iris" x1=".67" y1=".12" x2=".9" y2=".52">
+      <stop stop-color="#fbfcff"/>
+      <stop offset=".34" stop-color="#d0cdff"/>
+      <stop offset=".86" stop-color="#9795ff"/>
+      <stop offset="1" stop-color="#7677f7"/>
+    </linearGradient>
+    <radialGradient id="blue" cx=".3" cy="1" r=".68">
+      <stop stop-color="#2355ec"/>
+      <stop offset=".49" stop-color="#3983ff"/>
+      <stop offset=".8" stop-color="#74c8ff"/>
+      <stop offset="1" stop-color="#c5f5ff"/>
+    </radialGradient>
+    <linearGradient id="fold" x1=".42" y1=".85" x2=".7" y2=".12">
+      <stop stop-color="#122ec0"/>
+      <stop offset=".32" stop-color="#115cff"/>
+      <stop offset=".63" stop-color="#749fff"/>
+      <stop offset=".9" stop-color="#c2caff"/>
+      <stop offset="1" stop-color="#edecff"/>
+    </linearGradient>
+    <linearGradient id="light" x1=".35" y1=".97" x2=".42" y2=".15">
+      <stop stop-color="#1244de"/>
+      <stop offset=".49" stop-color="#247bfe"/>
+      <stop offset=".8" stop-color="#69cdff"/>
+      <stop offset="1" stop-color="#bdfbff"/>
+    </linearGradient>
+    <linearGradient id="violet" x2="1" y2=".1">
+      <stop stop-color="#1362ff"/>
+      <stop offset=".54" stop-color="#6495ff"/>
+      <stop offset=".8" stop-color="#8985ff"/>
+      <stop offset="1" stop-color="#cdaaff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1600" height="1000" fill="url(#sky)"/>
+  <rect width="1600" height="1000" fill="url(#pearl)"/>
+  <g stroke="#fff" stroke-opacity=".34" stroke-width="2">
+    <path fill="url(#ice)" d="M-10 16C262 102 335 481 900 511S1520 460 1610 428V1010H-10Z"/>
+    <path fill="url(#iris)" d="M-10 742C1034 944 996 421 1610 42V1010H-10Z"/>
+    <path fill="url(#blue)" d="M-10 271C320 361 412 711 946 706S1340 612 1610 510V1010H-10Z"/>
+    <path fill="url(#fold)" d="M-10 902C812 1158 997 418 1610 320V1010H-10Z"/>
+    <path fill="url(#light)" d="M-10 482C368 481 470 1038 1210 1030H-10Z"/>
+    <path fill="url(#violet)" d="M326 1010C1076 939 1138 650 1610 550V1010Z"/>
+  </g>
+</svg>
