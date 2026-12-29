@@ -1,0 +1,29 @@
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using ReverseProxy.Access;
+using ReverseProxy.Traffic;
+using Yarp.ReverseProxy.Model;
+
+namespace ReverseProxy.Proxying;
+
+/// <summary>Collects, while a request is handled, what the traffic log will say about it.</summary>
+internal sealed class RequestNote
+{
+    /// <summary>Set when the proxy itself decided the outcome; null when the request went to a server.</summary>
+    public TrafficResult? Result { get; set; }
+
+    public string Detail { get; set; } = "";
+    public string Site { get; set; } = "";
+    public string Server { get; set; } = "";
+
+    /// <summary>The path as the rules see it.</summary>
+    public RequestPath Path { get; set; }
+
+    /// <summary>The servers that the rules allow for this request, whether up or down.</summary>
+    public IReadOnlyList<DestinationState> Candidates { get; set; } = [];
+
+    /// <summary>An explanation to show the visitor, unless the response has already started.</summary>
+    public (string Title, string Text)? Page { get; set; }
+
+    public static RequestNote Of(HttpContext context) => context.Features.GetRequiredFeature<RequestNote>();
+}

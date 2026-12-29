@@ -1,0 +1,172 @@
+// Forms, the editor at the side, questions and short messages.
+import { h, fill, icon } from './dom.js';
+
+let ids = 0;
+
+/** Keeps track of fields, so that each problem the proxy reports can be shown where it belongs. */
+export class Form {
+  #fields = [];
+  #general = h('div', { role: 'alert' });
+
+  /** The place for problems that belong to no field. */
+  get general() {
+    return this.#general;
+  }
+
+  /** @param name The field's name in the settings, such as "hosts", or a function for names that change. */
+  field(name, label, control, hint) {
+    control.id = `field-${++ids}`;
+    const field = h('div', { class: 'field' }, h('label', { for: control.id }, label), control, hint && h('span', { class: 'hint' }, hint));
+    this.watch(name, control, field);
+    return field;
+  }
+
+  check(name, label, checked, hint) {
+    const control = h('input', { type: 'checkbox', checked });
+    const field = h('label', { class: 'check' }, control, h('span', {}, label, hint && h('span', { class: 'hint' }, hint)));
+    this.watch(name, control, field);
+    return { field, control };
+  }
+
+  /** Shows problems with this control inside the given element, until something is typed or chosen there. */
+  watch(name, control, place) {
+    const field = { name: typeof name === 'function' ? name : () => name, control, place };
+    this.#fields.push(field);
+    control.addEventListener('input', () => clearField(field));
+  }
+
+  /** @param prefix The part of the settings this form edits, such as "sites[2]." */
+  showError(error, prefix = '') {
+    this.clear();
+    const others = [];
+    let first;
+    for (const { field, message } of error.problems ?? []) {
+      const name = field.startsWith(prefix) ? field.slice(prefix.length) : field;
+      // "servers[0].address" belongs to the first server, and only without such a field to the whole list.
+      const [target] = this.#fields
+        .filter(item => item.control.isConnected && (name === item.name() || name.startsWith(`${item.name()}[`) || name.startsWith(`${item.name()}.`)))
+        .sort((a, b) => b.name().length - a.name().length);
+      if (target === undefined) {
+        others.push(message);
+        continue;
+      }
+
+      target.control.setAttribute('aria-invalid', 'true');
+      target.place.append(problem(message));
+      target.control.closest('details')?.setAttribute('open', '');
+      first ??= target.control;
+    }
+
+    if (error.problems === undefined || error.problems.length === 0) {
+      others.push(error.message);
+    }
+
+    fill(this.#general, others.map(problem));
+    first?.focus();
+  }
+
+  clear() {
+    fill(this.#general);
+    this.#fields.forEach(clearField);
+  }
+}
+
+function clearField({ control, place }) {
+  control.removeAttribute('aria-invalid');
+  place.querySelectorAll(':scope > .problem').forEach(old => old.remove());
+}
+
+function problem(message) {
+  return h('div', { class: 'problem' }, icon('error'), h('span', {}, message));
+}
+
+export function select(value, options) {
+  return h('select', { value }, Object.entries(options).map(([key, label]) => h('option', { value: key }, label)));
+}
+
+export function number(value, min, max) {
+  return h('input', { type: 'number', value: value ?? '', min, max, step: 1 });
+}
+
+/** A text box with one entry per line. */
+export function lines(entries, rows = 3) {
+  return h('textarea', { value: entries.join('\n'), rows, spellcheck: 'false' });
+}
+
+export const readLines = control => control.value.split(/[\n,;]/).map(line => line.trim()).filter(line => line !== '');
+
+/** Runs an action of a button and keeps the button from being pressed twice meanwhile. */
+export async function busy(button, action) {
+  button.disabled = true;
+  try {
+    return await action();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/**
+ * Opens an editor at the side of the page.
+ * @param build Gets the form and returns its content.
+ * @param onsave Saves; if it throws, the editor stays open and shows why.
+ * @param prefix Returns the part of the settings that is edited, such as "sites[2]."
+ */
+export function openEditor(title, build, onsave, prefix) {
+  const form = new Form();
+  const saveButton = h('button', { class: 'primary' }, 'Save');
+  let changed = false;
+  const mayClose = () => !changed || window.confirm('Close without saving your changes?');
+  const dialog = h('dialog', { class: 'editor', 'aria-label': title, onclose: () => dialog.remove() },
+    h('form', {
+      oninput: () => { changed = true; },
+      onsubmit: event => {
+        event.preventDefault();
+        form.clear();
+        busy(saveButton, onsave).then(() => {
+          dialog.close();
+          toast('Saved. The change is already in effect.');
+        }, error => form.showError(error, prefix()));
+      },
+    },
+      h('header', {}, h('h2', {}, title)),
+      h('div', { class: 'content fields' }, build(form)),
+      h('footer', {},
+        saveButton,
+        h('button', { type: 'button', onclick: () => mayClose() && dialog.close() }, 'Cancel'),
+        form.general)));
+  dialog.addEventListener('cancel', event => mayClose() || event.preventDefault());
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+/** Asks before doing something that can't be undone. Resolves to true or false. */
+export function ask(title, text, action) {
+  return new Promise(resolve => {
+    const dialog = h('dialog', {
+      class: 'question', 'aria-label': title,
+      onclose: () => {
+        dialog.remove();
+        resolve(dialog.returnValue === 'yes');
+      },
+    },
+      h('form', { method: 'dialog' },
+        h('header', {}, h('h2', {}, title)),
+        h('div', { class: 'content' }, h('p', {}, text)),
+        h('footer', {},
+          h('button', { class: 'danger', value: 'yes' }, action),
+          h('button', { value: 'no', autofocus: true }, 'Cancel'))));
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+const message = h('div', { class: 'toast', role: 'status' });
+let hiding;
+
+/** Shows a short message at the bottom of the page for a moment. */
+export function toast(text) {
+  document.body.append(message);
+  message.textContent = text;
+  clearTimeout(hiding);
+  hiding = setTimeout(() => { message.textContent = ''; }, 5000);
+}

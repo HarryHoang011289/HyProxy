@@ -1,0 +1,235 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using ReverseProxy.Config;
+using ReverseProxy.Traffic;
+
+namespace ReverseProxy.Tests;
+
+public sealed class TrafficLogTests : IDisposable
+{
+    private readonly TestFolder _folder = new();
+    private readonly ManualTime _time = new("2026-03-10T12:00:00Z");
+    private readonly ConfigStore _store;
+
+    public TrafficLogTests() => _store = new ConfigStore(_folder.Paths, NullLogger<ConfigStore>.Instance);
+
+    public void Dispose()
+    {
+        _store.Dispose();
+        _folder.Dispose();
+    }
+
+    private TrafficLog Open(long maxFileBytes = 1_000_000) => new(_folder.Paths, _store, _time, NullLogger<TrafficLog>.Instance, maxFileBytes);
+
+    private TrafficRecord Record(string path = "/") => new()
+    {
+        Time = _time.Now, Client = "10.0.0.5", Method = "GET", Scheme = "https", Host = "intranet.example.com", Path = path, Status = 200,
+        Result = TrafficResult.Forwarded, Site = "Intranet", Server = "http://10.0.0.11", Received = 12, Sent = 3456, Milliseconds = 7.89,
+    };
+
+    private string[] Files() => [.. new DirectoryInfo(_folder.Paths.TrafficLogs).GetFiles().Select(file => file.Name).Order()];
+
+    /// <summary>On Windows, File.ReadAllText refuses a file that is still being written to.</summary>
+    private static string ReadWhileOpen(string file)
+    {
+        using var reader = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd();
+    }
+
+    private string FileWith(string name, DateTime written, int megabytes = 0)
+    {
+        Directory.CreateDirectory(_folder.Paths.TrafficLogs);
+        var file = Path.Combine(_folder.Paths.TrafficLogs, name);
+        using (var stream = File.Create(file))
+        {
+            stream.SetLength(megabytes * 1024L * 1024L);
+        }
+
+        File.SetLastWriteTimeUtc(file, written);
+        return file;
+    }
+
+    [Fact]
+    public async Task Each_day_gets_a_file_with_one_line_per_request()
+    {
+        await using (var log = Open())
+        {
+            log.Add(Record("/a"));
+            _time.Now = _time.Now.AddDays(1);
+            log.Add(Record("/b"));
+            log.Add(Record("/c"));
+        }
+
+        Assert.Equal(["traffic-2026-03-10.csv", "traffic-2026-03-11.csv"], Files());
+        Assert.Equal(
+        [
+            "time,utc_offset,client,method,scheme,host,path,status,result,site,server,bytes_received,bytes_sent,duration_ms,detail",
+            "2026-03-10 12:00:00.000,+00:00,10.0.0.5,GET,https,intranet.example.com,/a,200,forwarded,Intranet,http://10.0.0.11,12,3456,7.9,",
+        ], File.ReadAllLines(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-10.csv")));
+        Assert.Equal(3, File.ReadAllLines(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-11.csv")).Length);
+    }
+
+    [Fact]
+    public async Task Continues_the_file_after_a_restart_without_a_second_header()
+    {
+        await using (var log = Open())
+        {
+            log.Add(Record("/a"));
+        }
+
+        await using (var log = Open())
+        {
+            log.Add(Record("/b"));
+        }
+
+        var file = Path.Combine(_folder.Paths.TrafficLogs, Assert.Single(Files()));
+        Assert.Equal(3, File.ReadAllLines(file).Length);
+        Assert.Equal(1, File.ReadAllText(file).Count(c => c == '\uFEFF') + (File.ReadAllBytes(file)[0] == 0xEF ? 1 : 0));
+    }
+
+    [Fact]
+    public async Task A_full_file_is_followed_by_the_next_one()
+    {
+        await using (var log = Open(maxFileBytes: 200))
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                log.Add(Record("/" + i));
+                await Eventually.TrueAsync(() => Directory.Exists(_folder.Paths.TrafficLogs) && Directory.GetFiles(_folder.Paths.TrafficLogs).Any(file => ReadWhileOpen(file).Contains($"/{i},")));
+            }
+        }
+
+        Assert.Equal(["traffic-2026-03-10-2.csv", "traffic-2026-03-10-3.csv", "traffic-2026-03-10.csv"], Files());
+    }
+
+    [Theory]
+    [InlineData("""/a,"b"&c""", "\"/a,\"\"b\"\"&c\"")]
+    [InlineData("=cmd|' /C calc'!A0", "'=cmd|' /C calc'!A0")]
+    [InlineData("+1", "'+1")]
+    [InlineData("a\r\nb", "\"a  b\"")]
+    public void Text_from_visitors_can_not_break_out_of_its_cell(string path, string cell) =>
+        Assert.Contains($",intranet.example.com,{cell},200,", TrafficLog.Format(Record(path)));
+
+    [Fact]
+    public async Task Old_files_are_deleted()
+    {
+        FileWith("traffic-2026-02-07.csv", new DateTime(2026, 2, 7, 23, 0, 0, DateTimeKind.Utc));
+        FileWith("traffic-2026-02-09.csv", new DateTime(2026, 2, 9, 23, 0, 0, DateTimeKind.Utc));
+        FileWith("notes.txt", new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        await using (var log = Open())
+        {
+            log.Add(Record());
+        }
+
+        Assert.Equal(["notes.txt", "traffic-2026-02-09.csv", "traffic-2026-03-10.csv"], Files());
+    }
+
+    [Fact]
+    public async Task The_oldest_files_go_when_all_together_are_too_big()
+    {
+        _store.Save(_store.Current.Config with { Log = new() { MaxTotalMegabytes = 10 } }, _store.Current.Version);
+        FileWith("traffic-2026-03-07.csv", new DateTime(2026, 3, 7, 23, 0, 0, DateTimeKind.Utc), megabytes: 4);
+        FileWith("traffic-2026-03-08.csv", new DateTime(2026, 3, 8, 23, 0, 0, DateTimeKind.Utc), megabytes: 4);
+        FileWith("traffic-2026-03-09.csv", new DateTime(2026, 3, 9, 23, 0, 0, DateTimeKind.Utc), megabytes: 4);
+        await using (var log = Open())
+        {
+            log.Add(Record());
+        }
+
+        Assert.Equal(["traffic-2026-03-08.csv", "traffic-2026-03-09.csv", "traffic-2026-03-10.csv"], Files());
+    }
+
+    [Fact]
+    public async Task Nothing_is_written_while_the_log_is_off()
+    {
+        _store.Save(_store.Current.Config with { Log = new() { Enabled = false } }, _store.Current.Version);
+        await using (var log = Open())
+        {
+            log.Add(Record());
+        }
+
+        Assert.False(Directory.Exists(_folder.Paths.TrafficLogs));
+    }
+
+    [Fact]
+    public async Task Recovers_when_the_log_can_be_written_again()
+    {
+        File.WriteAllText(_folder.Paths.TrafficLogs, "a file where the folder should be");
+        await using var log = Open();
+        log.Add(Record("/lost"));
+        await Eventually.TrueAsync(() => log.Problem is not null);
+
+        File.Delete(_folder.Paths.TrafficLogs);
+        log.Add(Record("/written"));
+        await Eventually.TrueAsync(() => log.Problem is null);
+        Assert.Contains("/written", ReadWhileOpen(Path.Combine(_folder.Paths.TrafficLogs, "traffic-2026-03-10.csv")));
+    }
+}
+
+public class TrafficMonitorTests
+{
+    private static TrafficRecord Record(TrafficResult result, int status = 200) => new() { Time = DateTimeOffset.UnixEpoch, Client = "", Result = result, Status = status };
+
+    [Fact]
+    public void Gives_the_requests_after_a_number()
+    {
+        var monitor = new TrafficMonitor(TimeProvider.System);
+        Assert.Empty(monitor.After(0, 10));
+        for (var i = 0; i < 1500; i++)
+        {
+            monitor.Add(Record(TrafficResult.Forwarded));
+        }
+
+        Assert.Equal([1498, 1499, 1500], monitor.After(1497, 10).Select(record => record.Id));
+        Assert.Equal([1499, 1500], monitor.After(0, 2).Select(record => record.Id));
+        Assert.Equal(1000, monitor.After(0, 5000).Count);
+        Assert.Empty(monitor.After(1500, 10));
+        Assert.Empty(monitor.After(9999, 10));
+    }
+
+    [Fact]
+    public void Counts_the_last_ten_minutes_in_steps_of_ten_seconds()
+    {
+        var time = new ManualTime("2026-03-10T12:00:05Z");
+        var monitor = new TrafficMonitor(time);
+        monitor.Add(Record(TrafficResult.Forwarded));
+        monitor.Add(Record(TrafficResult.Forwarded, 503));
+        monitor.Add(Record(TrafficResult.Refused, 0));
+        time.Now = time.Now.AddSeconds(10);
+        monitor.Add(Record(TrafficResult.ServerError, 502));
+
+        var history = monitor.History();
+        Assert.Equal(60, history.Count);
+        Assert.Equal((1, 1, 1), (history[^2].Ok, history[^2].Blocked, history[^2].Failed));
+        Assert.Equal((0, 0, 1), (history[^1].Ok, history[^1].Blocked, history[^1].Failed));
+        Assert.Equal(10, history[^1].Start - history[^2].Start);
+
+        time.Now = time.Now.AddMinutes(10);
+        Assert.All(monitor.History(), slice => Assert.Equal(0, slice.Ok + slice.Blocked + slice.Failed));
+    }
+
+    [Fact]
+    public void Refused_addresses_are_logged_once_a_minute_and_counted()
+    {
+        var time = new ManualTime("2026-03-10T12:00:00Z");
+        var refused = new RefusedClients(time);
+        var address = System.Net.IPAddress.Parse("10.9.9.9");
+        Assert.Equal(1, refused.Add(address));
+        Assert.Equal(0, refused.Add(address));
+        Assert.Equal(0, refused.Add(address));
+        time.Now = time.Now.AddMinutes(1);
+        Assert.Equal(3, refused.Add(address));
+
+        var entry = Assert.Single(refused.Latest(_ => false, 10));
+        Assert.Equal(("10.9.9.9", 4, time.Now), (entry.Address, entry.Attempts, entry.Last));
+        Assert.Empty(refused.Latest(_ => true, 10));
+
+        for (var i = 0; i < 1000; i++)
+        {
+            time.Now = time.Now.AddSeconds(1);
+            refused.Add(new System.Net.IPAddress([10, 1, (byte)(i / 256), (byte)i]));
+        }
+
+        Assert.Equal(500, refused.Latest(_ => false, 5000).Count);
+        Assert.Equal("10.1.3.231", refused.Latest(_ => false, 1).Single().Address);
+    }
+}

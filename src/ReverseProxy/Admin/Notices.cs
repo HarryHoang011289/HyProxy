@@ -1,0 +1,93 @@
+using ReverseProxy.Hosting;
+using ReverseProxy.Tls;
+
+namespace ReverseProxy.Admin;
+
+/// <param name="Level">"error": something doesn't work. "warning": it will, or it might. "info": good to know.</param>
+/// <param name="Page">The page of the admin site where it can be fixed, or empty.</param>
+public sealed record Notice(string Level, string Text, string Page);
+
+/// <summary>Everything that needs the administrator's attention, worst first.</summary>
+internal static class Notices
+{
+    public static IReadOnlyList<Notice> Find(ProxyServer server, DateTimeOffset now)
+    {
+        var errors = new List<Notice>();
+        var warnings = new List<Notice>();
+        var infos = new List<Notice>();
+        var config = server.Store.Current.Config;
+
+        foreach (var port in server.Ports.Where(port => port.Problem is not null))
+        {
+            var instead = port.Open is { } open ? $" {port.Name} is still using port {open.Port}." : $" {port.Name} is not available until this is solved.";
+            errors.Add(new Notice("error", $"{port.Problem}{instead}", "settings"));
+        }
+
+        warnings.AddRange(server.Ports.Where(port => port.Warning is not null).Select(port => new Notice("warning", port.Warning!, "settings")));
+
+        if (server.Store.FileError is { } fileError)
+        {
+            errors.Add(new Notice("error", $"config.json was changed, but can't be used, so the earlier settings stay in force. {fileError}", ""));
+        }
+
+        if (server.TrafficLog.Problem is { } logProblem)
+        {
+            errors.Add(new Notice("error", $"The traffic log can't be written: {logProblem}", "settings"));
+        }
+
+        if (server.Certificates.StoreError is { } storeError)
+        {
+            errors.Add(new Notice("error", $"The Windows certificate store can't be read: {storeError}", "certificates"));
+        }
+
+        foreach (var site in config.Sites)
+        {
+            var states = server.Proxy.ServersOf(site.Name);
+            var down = states.Values.Count(state => state.State == "down");
+            if (down > 0 && down == states.Count)
+            {
+                errors.Add(new Notice("error", $"{site.Name}: {(down == 1 ? "its server is down" : "all servers are down")}.", "sites"));
+            }
+            else if (down > 0)
+            {
+                warnings.Add(new Notice("warning", $"{site.Name}: {down} of {states.Count} servers {(down == 1 ? "is" : "are")} down. The others are taking over.", "sites"));
+            }
+
+            if (states.Values.Any(state => state.AsksForWindowsSignIn))
+            {
+                warnings.Add(new Notice("warning", $"{site.Name} asks for Windows sign-in (NTLM or Kerberos), which can't pass through this proxy.", "sites"));
+            }
+
+        }
+
+        if (config.Listen.HttpsPort is not null)
+        {
+            var hosts = config.Sites.SelectMany(site => site.Hosts.Where(host => host != "*").Select(host => (Name: host, site.RedirectToHttps)))
+                .Select(host => (host.Name, host.RedirectToHttps, Certificate: server.Certificates.Find(host.Name))).ToList();
+            errors.AddRange(hosts.Where(host => host.Certificate is null && host.RedirectToHttps).Select(host => host.Name).Distinct()
+                .Select(name => new Notice("error", $"Visitors of {name} are sent to HTTPS, but the certificate store has no valid certificate for that name.", "certificates")));
+            warnings.AddRange(hosts.Where(host => host.Certificate is not null && ExpiresSoon(host.Certificate, now)).GroupBy(host => host.Certificate!, host => host.Name)
+                .Select(group => new Notice("warning", $"The certificate for {string.Join(", ", group.Distinct())} expires on {group.Key.Certificate.NotAfter:yyyy-MM-dd}.", "certificates")));
+        }
+
+        if (server.TrafficLog.Dropped > 0)
+        {
+            warnings.Add(new Notice("warning", $"{server.TrafficLog.Dropped} requests are missing from the traffic log, because the disk could not keep up.", "settings"));
+        }
+
+        if (config.Sites.Count > 0 && config.AllowedClients.All(entry => entry is "127.0.0.1" or "::1"))
+        {
+            infos.Add(new Notice("info", "Only this server itself can connect to the proxy. Add the addresses of your visitors to let them in.", "access"));
+        }
+
+        return [.. errors, .. warnings, .. infos];
+    }
+
+    /// <summary>A month ahead, or less for certificates that only live a few weeks anyway.</summary>
+    public static bool ExpiresSoon(CertificateEntry entry, DateTimeOffset now)
+    {
+        var lifetime = entry.Certificate.NotAfter - entry.Certificate.NotBefore;
+        var ahead = TimeSpan.FromDays(Math.Min(30, lifetime.TotalDays / 4));
+        return entry.Certificate.NotAfter.ToUniversalTime() - now.UtcDateTime < ahead;
+    }
+}

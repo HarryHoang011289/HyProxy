@@ -1,0 +1,132 @@
+namespace ReverseProxy.Config;
+
+/// <summary>Everything in config.json. The admin page edits this same file.</summary>
+public sealed record ProxyConfig
+{
+    public ListenSettings Listen { get; init; } = new();
+
+    /// <summary>
+    /// The only addresses that may connect: single addresses, CIDR blocks or from-to ranges.
+    /// A new installation lets in nobody but the server itself.
+    /// </summary>
+    public IReadOnlyList<string> AllowedClients { get; init; } = ["127.0.0.1", "::1"];
+
+    public IReadOnlyList<SiteConfig> Sites { get; init; } = [];
+
+    /// <summary>Checked from top to bottom; the first match decides. No match means allowed.</summary>
+    public IReadOnlyList<RuleConfig> Rules { get; init; } = [];
+
+    public LogSettings Log { get; init; } = new();
+}
+
+public sealed record ListenSettings
+{
+    /// <summary>"*" for every address of this server, or one of its IP addresses.</summary>
+    public string Address { get; init; } = "*";
+
+    /// <summary>Null turns HTTP off.</summary>
+    public int? HttpPort { get; init; } = 80;
+
+    /// <summary>Null turns HTTPS off.</summary>
+    public int? HttpsPort { get; init; } = 443;
+
+    /// <summary>The admin page's port. It always listens on localhost only.</summary>
+    public int AdminPort { get; init; } = 9900;
+}
+
+public sealed record SiteConfig
+{
+    public string Name { get; init; } = "";
+
+    /// <summary>Host names, "*.example.com" for all subdomains, or "*" for any name.</summary>
+    public IReadOnlyList<string> Hosts { get; init; } = [];
+
+    /// <summary>Only requests under this path belong to the site.</summary>
+    public string Path { get; init; } = "/";
+
+    /// <summary>Removes <see cref="Path"/> from the request before it is passed on.</summary>
+    public bool StripPath { get; init; }
+
+    public bool RedirectToHttps { get; init; }
+
+    public IReadOnlyList<ServerConfig> Servers { get; init; } = [];
+
+    public LoadBalancing LoadBalancing { get; init; } = LoadBalancing.RoundRobin;
+
+    /// <summary>Keeps each visitor on the same server by means of a cookie.</summary>
+    public bool StickySessions { get; init; }
+
+    /// <summary>Passes on the host name the visitor used, instead of the server's own name.</summary>
+    public bool SendOriginalHost { get; init; } = true;
+
+    /// <summary>Skips the certificate check on https:// servers.</summary>
+    public bool AcceptAnyCertificate { get; init; }
+
+    /// <summary>How long a request or WebSocket may go without any data moving.</summary>
+    public int TimeoutSeconds { get; init; } = 100;
+
+    public HealthCheckSettings HealthCheck { get; init; } = new();
+}
+
+public sealed record ServerConfig
+{
+    public string Address { get; init; } = "";
+
+    /// <summary>False takes the server out of use without deleting it, for example during maintenance.</summary>
+    public bool Enabled { get; init; } = true;
+}
+
+public enum LoadBalancing
+{
+    /// <summary>Each server in turn.</summary>
+    RoundRobin,
+
+    /// <summary>The server with the fewest requests in progress.</summary>
+    LeastBusy,
+
+    /// <summary>Always the first server that is up; the others are standbys.</summary>
+    FirstAvailable,
+}
+
+public sealed record HealthCheckSettings
+{
+    public bool Enabled { get; init; } = true;
+    public string Path { get; init; } = "/";
+    public int IntervalSeconds { get; init; } = 10;
+
+    /// <summary>
+    /// False: any answer below 500 counts as up, so a login page or redirect is fine.
+    /// True: only 200 to 299 counts.
+    /// </summary>
+    public bool RequireSuccess { get; init; }
+}
+
+public sealed record RuleConfig
+{
+    public string Name { get; init; } = "";
+    public bool Enabled { get; init; } = true;
+    public RuleAction Action { get; init; } = RuleAction.Block;
+
+    // An empty list means "any". All conditions that are filled in must match.
+    public IReadOnlyList<string> Clients { get; init; } = [];
+    public IReadOnlyList<string> Sites { get; init; } = [];
+    public IReadOnlyList<string> Paths { get; init; } = [];
+    public IReadOnlyList<string> Servers { get; init; } = [];
+}
+
+public enum RuleAction
+{
+    Block,
+    Allow,
+}
+
+public sealed record LogSettings
+{
+    public bool Enabled { get; init; } = true;
+
+    /// <summary>Off by default, because query strings often carry tokens and personal data.</summary>
+    public bool QueryStrings { get; init; }
+
+    public int KeepDays { get; init; } = 30;
+    public int MaxTotalMegabytes { get; init; } = 5000;
+}

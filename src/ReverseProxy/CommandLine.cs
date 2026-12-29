@@ -1,0 +1,270 @@
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
+using Microsoft.Extensions.Logging;
+using ReverseProxy.Admin;
+using ReverseProxy.Config;
+using ReverseProxy.Hosting;
+
+namespace ReverseProxy;
+
+internal static class CommandLine
+{
+    private const string Help = """
+        Reverse proxy for Windows Server
+
+          ReverseProxy.exe                 Runs the proxy: as a service, or in this window until Ctrl+C
+          ReverseProxy.exe set-password    Sets the password of the admin page
+          ReverseProxy.exe check           Checks config.json and lists what is wrong with it
+          ReverseProxy.exe show            Shows the settings the way the proxy understands them
+          ReverseProxy.exe init            Creates config.json, unless there already is one
+              --allow <addresses>          Who may connect, separated by commas: 10.0.0.0/8,192.168.1.20
+              --http-port <port>           Default 80; 0 turns HTTP off
+              --https-port <port>          Default 443; 0 turns HTTPS off
+              --admin-port <port>          Default 9900
+              --address <address>          The only IP address to listen on, instead of all of them
+          ReverseProxy.exe version         Shows the version
+
+          --data <folder>                  Uses another folder instead of C:\ProgramData\ReverseProxy
+        """;
+
+    // A script that reads the output sees it through the console's old character set, which would damage some letters
+    // and turn curly quotes into plain ones. The standard encoder writes those as \u201C and so on.
+    private static readonly JsonSerializerOptions ShowOptions = new(ConfigJson.Options)
+    {
+        Encoder = Console.IsOutputRedirected ? JavaScriptEncoder.Default : ConfigJson.Options.Encoder,
+    };
+
+    private static readonly string[] KnownOptions = ["data", "allow", "http-port", "https-port", "admin-port", "address"];
+
+    public static async Task<int> RunAsync(string[] args)
+    {
+        if (!TryParse(args, out var command, out var options, out var error))
+        {
+            Console.Error.WriteLine(error);
+            Console.Error.WriteLine();
+            Console.Error.WriteLine(Help);
+            return 2;
+        }
+
+        var paths = new AppPaths(options.GetValueOrDefault("data") ?? AppPaths.DefaultData);
+        try
+        {
+            switch (command)
+            {
+                case "run":
+                    await RunServerAsync(paths);
+                    return 0;
+                case "set-password":
+                    return SetPassword(paths);
+                case "check":
+                    return Check(paths, show: false);
+                case "show":
+                    return Check(paths, show: true);
+                case "init":
+                    return Initialize(paths, options);
+                case "version":
+                    Console.WriteLine(ProxyServer.Version);
+                    return 0;
+                default:
+                    Console.WriteLine(Help);
+                    return 0;
+            }
+        }
+        // Nobody sees the text of a service. There, the unhandled exception ends up in the Windows event log instead.
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && !WindowsServiceHelpers.IsWindowsService())
+        {
+            Console.Error.WriteLine(ex is UnauthorizedAccessException ? $"{ex.Message} Run this as an administrator." : ex.Message);
+            return 1;
+        }
+    }
+
+    private static bool TryParse(string[] args, out string command, out Dictionary<string, string> options, out string error)
+    {
+        (command, options, error) = ("run", [], "");
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] is "-h" or "--help" or "/?" or "help")
+            {
+                command = "help";
+                return true;
+            }
+
+            if (args[i].StartsWith("--", StringComparison.Ordinal))
+            {
+                var name = args[i][2..];
+                if (!KnownOptions.Contains(name) || i + 1 == args.Length)
+                {
+                    error = KnownOptions.Contains(name) ? $"{args[i]} needs a value." : $"{args[i]} is not a known option.";
+                    return false;
+                }
+
+                options[name] = args[++i];
+            }
+            else if (i == 0 && args[i] is "run" or "set-password" or "check" or "show" or "init" or "version")
+            {
+                command = args[i];
+            }
+            else
+            {
+                error = $"\"{args[i]}\" is not a known command.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static async Task RunServerAsync(AppPaths paths)
+    {
+        var events = new EventBuffer(TimeProvider.System);
+        var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings { ApplicationName = "ReverseProxy" });
+        builder.Logging.AddProvider(events);
+        builder.Logging.AddSimpleConsole(console => (console.SingleLine, console.TimestampFormat) = (true, "HH:mm:ss "));
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Logging.AddFilter("ReverseProxy", LogLevel.Information);
+        // YARP reports every failed request with a stack trace. The traffic log and the server-down events cover those.
+        builder.Logging.AddFilter("Yarp", LogLevel.Error);
+        builder.Logging.AddFilter("Microsoft.AspNetCore.DataProtection", LogLevel.Error);
+
+        // Does nothing in a console window. As a service, it also sends the log to the Windows event log.
+        builder.Services.AddWindowsService(service => service.ServiceName = "ReverseProxy");
+        builder.Services.Configure<HostOptions>(host => host.ShutdownTimeout = TimeSpan.FromSeconds(20));
+        builder.Services.AddSingleton(provider =>
+            new ProxyServer(paths, events, provider.GetRequiredService<ILoggerFactory>(), TimeProvider.System));
+        builder.Services.AddHostedService<Service>();
+        await builder.Build().RunAsync();
+    }
+
+    private static int SetPassword(AppPaths paths)
+    {
+        string password;
+        if (Console.IsInputRedirected)
+        {
+            using var input = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
+            password = input.ReadLine() ?? "";
+        }
+        else
+        {
+            Console.WriteLine($"Choose a password for the admin page, at least {AdminPassword.MinLength} characters.");
+            password = Prompt("New password: ");
+            if (password != Prompt("Repeat it:    "))
+            {
+                Console.Error.WriteLine("The two passwords are different. Nothing was changed.");
+                return 1;
+            }
+        }
+
+        if (AdminPassword.FindProblem(password) is { } problem)
+        {
+            Console.Error.WriteLine($"{problem} Nothing was changed.");
+            return 1;
+        }
+
+        new AdminPassword(paths).Set(password);
+        Console.WriteLine("The password is set.");
+        return 0;
+    }
+
+    private static string Prompt(string label)
+    {
+        Console.Write(label);
+        var typed = new StringBuilder();
+        while (Console.ReadKey(intercept: true) is { Key: not ConsoleKey.Enter } key)
+        {
+            if (key.Key == ConsoleKey.Backspace)
+            {
+                typed.Length = Math.Max(0, typed.Length - 1);
+            }
+            else if (!char.IsControl(key.KeyChar))
+            {
+                typed.Append(key.KeyChar);
+            }
+        }
+
+        Console.WriteLine();
+        return typed.ToString();
+    }
+
+    private static int Check(AppPaths paths, bool show)
+    {
+        if (!File.Exists(paths.Config))
+        {
+            Console.Error.WriteLine($"{paths.Config} does not exist.");
+            return 1;
+        }
+
+        if (!ConfigJson.TryRead(File.ReadAllBytes(paths.Config), out var config, out var error))
+        {
+            Console.Error.WriteLine($"{paths.Config}: {error}");
+            return 1;
+        }
+
+        var (tidy, problems) = ConfigCheck.Run(config);
+        if (!Report(problems))
+        {
+            return 1;
+        }
+
+        Console.WriteLine(show ? JsonSerializer.Serialize(tidy, ShowOptions) : $"{paths.Config} is fine.");
+        return 0;
+    }
+
+    private static int Initialize(AppPaths paths, Dictionary<string, string> options)
+    {
+        if (File.Exists(paths.Config))
+        {
+            Console.WriteLine($"{paths.Config} already exists and stays as it is.");
+            return 0;
+        }
+
+        var config = new ProxyConfig();
+        var allow = options.GetValueOrDefault("allow")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+        config = config with
+        {
+            AllowedClients = [.. config.AllowedClients, .. allow],
+            Listen = config.Listen with
+            {
+                Address = options.GetValueOrDefault("address") ?? config.Listen.Address,
+                HttpPort = Number("http-port", config.Listen.HttpPort),
+                HttpsPort = Number("https-port", config.Listen.HttpsPort),
+                AdminPort = Number("admin-port", config.Listen.AdminPort) ?? config.Listen.AdminPort,
+            },
+        };
+
+        var (tidy, problems) = ConfigCheck.Run(config);
+        if (!Report(problems))
+        {
+            return 1;
+        }
+
+        Directory.CreateDirectory(paths.Data);
+        ConfigStore.WriteSafely(paths.Config, ConfigJson.Write(tidy));
+        Console.WriteLine($"{paths.Config} was created.");
+        return 0;
+
+        // Text that isn't a number becomes -1, which the check then rejects with an explanation.
+        int? Number(string name, int? fallback) =>
+            !options.TryGetValue(name, out var text) ? fallback : int.TryParse(text, out var number) ? number : -1;
+    }
+
+    /// <returns>True if there are no problems.</returns>
+    private static bool Report(IReadOnlyList<ConfigProblem> problems)
+    {
+        foreach (var problem in problems)
+        {
+            Console.Error.WriteLine($"{problem.Field}: {problem.Message}");
+        }
+
+        return problems.Count == 0;
+    }
+
+    private sealed class Service(ProxyServer server) : IHostedService
+    {
+        public Task StartAsync(CancellationToken cancellationToken) => server.StartAsync(cancellationToken);
+        public Task StopAsync(CancellationToken cancellationToken) => server.StopAsync(cancellationToken);
+    }
+}

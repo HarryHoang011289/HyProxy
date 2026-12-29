@@ -1,0 +1,118 @@
+// Ports, the traffic log and the password of this page.
+import { h, fill, icon, drawWhenChanged } from './dom.js';
+import { busy, Form, number, toast } from './form.js';
+import { call, useKey } from './api.js';
+import { remember, save, state } from './state.js';
+
+export const title = 'Settings';
+
+export function open(page) {
+  const ports = h('div', { class: 'stack' });
+  fill(page, h('header', {}, h('h1', {}, title)), portForm(ports), logForm(), passwordForm(), about());
+
+  const drawPorts = drawWhenChanged(items => fill(ports, items.map(port => h('div', { class: 'answer' },
+    icon(port.problem !== null ? 'error' : port.warning !== null ? 'warning' : port.open === null ? 'off' : 'ok'), h('span', {}, `${port.name}: ${portState(port)}`)))));
+  return () => drawPorts(state.live.ports);
+}
+
+function portState({ open, problem, warning }) {
+  if (problem !== null) {
+    return `${problem} ${open === null ? 'The proxy keeps trying.' : `Still using port ${open}.`}`;
+  }
+
+  return warning ?? (open === null ? 'switched off' : `listening on port ${open}`);
+}
+
+/** A form that saves one part of the settings: "listen" or "log". */
+function section(part, heading, build, read) {
+  const form = new Form();
+  let isSame = remember(config => config[part]);
+  const button = h('button', { class: 'primary' }, 'Save');
+  return h('section', {}, h('h2', {}, heading), h('form', {
+    class: 'fields',
+    onsubmit: event => {
+      event.preventDefault();
+      form.clear();
+      busy(button, () => save(config => { config[part] = read(); }, isSame)).then(() => {
+        isSame = remember(config => config[part]);
+        toast('Saved. The change is already in effect.');
+      }, error => form.showError(error));
+    },
+  }, build(form), h('div', { class: 'buttons' }, button), form.general));
+}
+
+function portForm(status) {
+  const { listen } = state.config;
+  const http = number(listen.httpPort, 1, 65535);
+  const https = number(listen.httpsPort, 1, 65535);
+  const admin = number(listen.adminPort, 1, 65535);
+  const address = h('input', { value: listen.address });
+  return section('listen', 'Ports', form => [
+    status,
+    h('div', { class: 'side-by-side' },
+      form.field('listen.httpPort', 'HTTP port', http, 'Usually 80. Leave empty to switch HTTP off.'),
+      form.field('listen.httpsPort', 'HTTPS port', https, 'Usually 443. Leave empty to switch HTTPS off.'),
+      form.field('listen.adminPort', 'Port of this page', admin, 'This page can only be opened on the server itself.')),
+    form.field('listen.address', 'IP address', address, '* listens on all addresses of this server. Enter one of them to leave the others to another program, such as IIS.'),
+  ], () => {
+    const port = control => Number.isNaN(control.valueAsNumber) ? null : control.valueAsNumber;
+    return { address: address.value, httpPort: port(http), httpsPort: port(https), adminPort: port(admin) ?? 0 };
+  });
+}
+
+function logForm() {
+  const { log } = state.config;
+  const keep = number(log.keepDays, 1, 3650);
+  const size = number(log.maxTotalMegabytes, 10, 1000000);
+  let enabled;
+  let queries;
+  return section('log', 'Traffic log', form => {
+    enabled = form.check('log.enabled', 'Write every request to a file', log.enabled);
+    queries = form.check('log.queryStrings', 'Include what follows the ? in addresses', log.queryStrings, 'Off by default, because it often contains passwords, tokens or personal data.');
+    return [
+      h('p', { class: 'quiet-text' }, 'One CSV file per day, for Excel or any log tool, in ', h('code', {}, state.live.logFolder)),
+      enabled.field, queries.field,
+      h('div', { class: 'side-by-side' },
+        form.field('log.keepDays', 'Keep files for this many days', keep),
+        form.field('log.maxTotalMegabytes', 'Use at most this many megabytes', size, 'The oldest files are deleted first.')),
+    ];
+  }, () => ({ enabled: enabled.control.checked, queryStrings: queries.control.checked, keepDays: keep.valueAsNumber || 0, maxTotalMegabytes: size.valueAsNumber || 0 }));
+}
+
+function passwordForm() {
+  const form = new Form();
+  const field = (autocomplete, minlength) => h('input', { type: 'password', autocomplete, minlength, required: true });
+  const current = field('current-password');
+  const wanted = field('new-password', 12);
+  const repeated = field('new-password');
+  const button = h('button', { class: 'primary' }, 'Change password');
+  return h('section', {}, h('h2', {}, 'Password of this page'), h('form', {
+    class: 'fields',
+    onsubmit: event => {
+      event.preventDefault();
+      form.clear();
+      if (wanted.value !== repeated.value) {
+        form.showError({ message: 'The two new passwords are different.' });
+        return;
+      }
+
+      busy(button, () => call('POST', '/api/password', { current: current.value, new: wanted.value })).then(({ key }) => {
+        useKey(key);
+        event.target.reset();
+        toast('The password was changed. Everybody else has been signed out.');
+      }, error => form.showError(error));
+    },
+  },
+    h('input', { type: 'text', autocomplete: 'username', value: 'admin', hidden: true }), // Lets password managers file it under a name.
+    h('div', { class: 'side-by-side' },
+      form.field('current', 'Current password', current),
+      form.field('new', 'New password', wanted, 'At least 12 characters'),
+      form.field('repeated', 'New password again', repeated)),
+    h('div', { class: 'buttons' }, button), form.general));
+}
+
+function about() {
+  return h('section', {}, h('h2', {}, 'Settings file'),
+    h('p', { class: 'quiet-text' }, 'Everything except the password is in ', h('code', {}, state.live.configFile),
+      '. You can also edit that file by hand: the proxy notices within a few seconds. Before every change made here, a copy is kept in the folder "backups" next to it.'));
+}

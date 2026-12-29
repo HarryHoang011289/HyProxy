@@ -1,0 +1,262 @@
+// The websites behind the proxy and the servers they run on.
+import { h, fill, icon, iconButton, count, drawWhenChanged, formatDay } from './dom.js';
+import { ask, busy, lines, number, openEditor, readLines, select, toast } from './form.js';
+import { call } from './api.js';
+import { remember, save, state } from './state.js';
+
+const balancing = {
+  roundRobin: 'Each server in turn',
+  leastBusy: 'The server with the fewest requests in progress',
+  firstAvailable: 'The first server that is up; the others are standbys',
+};
+
+const newSite = {
+  name: '', hosts: [], path: '/', stripPath: false, redirectToHttps: false, servers: [{ address: '', enabled: true }],
+  loadBalancing: 'roundRobin', stickySessions: false, sendOriginalHost: true, acceptAnyCertificate: false, timeoutSeconds: 100,
+  healthCheck: { enabled: true, path: '/', intervalSeconds: 10, requireSuccess: false },
+};
+
+export const title = 'Sites';
+
+export function open(page) {
+  const list = h('div', { class: 'page' });
+  fill(page,
+    h('header', {}, h('h1', {}, title), h('button', { type: 'button', class: 'primary', onclick: () => edit() }, 'Add site')),
+    list);
+  let activity = new Map();
+
+  const draw = drawWhenChanged(({ sites, listen }) => {
+    activity = new Map();
+    fill(list, sites.length === 0 && firstSteps(), sites.map((site, index) => describe(site, index, listen, activity)));
+  });
+
+  return () => {
+    const live = new Map(state.live.sites.map(site => [site.name, site]));
+    draw({
+      listen: state.config.listen,
+      // The number of requests in progress changes all the time, so it is updated on its own below.
+      sites: state.config.sites.map(site => {
+        const { servers = [], certificates = [] } = live.get(site.name) ?? {};
+        return { ...site, certificates, states: servers.map(({ active, ...rest }) => rest) };
+      }),
+    });
+    for (const site of state.live.sites) {
+      for (const server of site.servers) {
+        const place = activity.get(`${site.name} ${server.address}`);
+        if (place !== undefined) {
+          place.textContent = server.active > 0 ? `, ${count(server.active, 'request')} in progress` : '';
+        }
+      }
+    }
+  };
+}
+
+/** What to do right after the installation. */
+export function firstSteps() {
+  return h('section', {},
+    h('h2', {}, 'Publish your first site'),
+    h('ol', { class: 'steps' },
+      h('li', {}, 'On the ', h('a', { href: '#sites' }, 'Sites'), ' page, add the name visitors type into their browser and the server the site runs on.'),
+      h('li', {}, 'On the ', h('a', { href: '#access' }, 'Access'), ' page, allow the addresses your visitors come from. A new installation only lets this server itself connect.'),
+      h('li', {}, 'In DNS, point the name of the site to this server.')));
+}
+
+function describe(site, index, listen, activity) {
+  const summary = [
+    site.servers.length > 1 && balancing[site.loadBalancing],
+    site.stickySessions && 'Visitors stay on the same server',
+    site.redirectToHttps && 'http:// is sent to https://',
+    site.stripPath && `${site.path} is removed before passing on`,
+    !site.healthCheck.enabled && 'Servers are not checked regularly',
+  ].filter(Boolean);
+  return h('section', {},
+    h('header', {}, h('h2', {}, site.name),
+      h('div', { class: 'buttons' },
+        h('button', { type: 'button', onclick: () => edit(index), 'aria-label': `Edit ${site.name}` }, 'Edit'),
+        h('button', { type: 'button', class: 'quiet', onclick: () => remove(site), 'aria-label': `Delete ${site.name}` }, 'Delete'))),
+    h('dl', { class: 'facts' },
+      h('dt', {}, site.hosts.length === 1 ? 'Address' : 'Addresses'),
+      h('dd', {}, site.hosts.map(host => h('div', {}, host === '*' ? 'Any name' : host, site.path === '/' ? '' : site.path))),
+      h('dt', {}, site.servers.length === 1 ? 'Server' : 'Servers'),
+      h('dd', {}, h('ul', { class: 'servers' }, site.servers.map(server => describeServer(site, server, activity)))),
+      listen.httpsPort !== null && site.certificates.length > 0 && [
+        h('dt', {}, 'Certificate'),
+        h('dd', {}, site.certificates.map(certificate => describeCertificate(certificate, site))),
+      ],
+      summary.length > 0 && [h('dt', {}, 'Settings'), h('dd', {}, summary.map(text => h('div', {}, text)))]));
+}
+
+function describeServer(site, server, activity) {
+  const known = site.states.find(item => item.address === server.address);
+  const [picture, text] = {
+    up: ['ok', 'Up'],
+    down: ['error', known?.problem ? `Down. ${known.problem}` : 'Down'],
+    off: ['off', 'Switched off'],
+  }[known?.state] ?? ['unknown', site.healthCheck.enabled ? 'Not checked yet' : 'Not checked'];
+  const active = h('span', { class: 'quiet-text' });
+  activity.set(`${site.name} ${server.address}`, active);
+  return h('li', {},
+    h('span', { class: 'wrap' }, server.address),
+    h('div', { class: 'stack' },
+      h('div', { class: 'with-icon' }, icon(picture), h('span', {}, text, active)),
+      known?.windowsSignIn && h('div', { class: 'with-icon' }, icon('warning'), h('span', {}, 'Asks for Windows sign-in, which can\'t pass through this proxy'))));
+}
+
+function describeCertificate({ host, found, expires, soon, trusted }, site) {
+  if (!found) {
+    return h('div', { class: 'with-icon' }, icon(site.redirectToHttps ? 'error' : 'info'),
+      h('span', {}, `None for ${host}, so https:// does not work for this name. `, h('a', { href: '#certificates' }, 'How to add one')));
+  }
+
+  return h('div', { class: 'with-icon' }, icon(soon || !trusted ? 'warning' : 'ok'),
+    h('span', {}, `${host}: valid until ${formatDay(new Date(expires))}`, trusted ? '' : ', but this server does not trust its issuer'));
+}
+
+async function remove(site) {
+  if (await ask(`Delete ${site.name}?`, 'Visitors can\'t open this site any more. Rules that name only this site or its servers are deleted with it.', 'Delete site')) {
+    try {
+      await save(config => {
+        config.sites = config.sites.filter(other => other.name !== site.name);
+        forgetInRules(config);
+      });
+      toast(`${site.name} was deleted.`);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+}
+
+/** Takes sites and servers that no longer exist out of the rules. */
+function forgetInRules(config) {
+  const names = new Set(config.sites.map(site => site.name));
+  const addresses = new Set(config.sites.flatMap(site => site.servers.map(server => server.address)));
+  config.rules = config.rules.flatMap(rule => {
+    const sites = rule.sites.filter(name => names.has(name));
+    const servers = rule.servers.filter(address => addresses.has(address));
+    // A rule whose last site is gone must not turn into a rule for all sites.
+    const empty = (rule.sites.length > 0 && sites.length === 0) || (rule.servers.length > 0 && servers.length === 0);
+    return empty ? [] : [{ ...rule, sites, servers }];
+  });
+}
+
+/** Opens the editor for the site at this position, or for a new one. */
+function edit(index) {
+  const site = index === undefined ? newSite : structuredClone(state.config.sites[index]);
+  const isSame = remember(config => config.sites[index]);
+  let read;
+
+  openEditor(site.name === '' ? 'Add site' : `Edit ${site.name}`, form => {
+    const name = h('input', { value: site.name, maxlength: 60, placeholder: 'Intranet' });
+    const hosts = lines(site.hosts, 2);
+    const servers = serverRows(form, site.servers, () => ({
+      host: readLines(hosts).find(host => !host.startsWith('*')) ?? '',
+      path: healthPath.value,
+      acceptAnyCertificate: anyCertificate.control.checked,
+    }), rowCount => { together.hidden = rowCount < 2; });
+    const policy = select(site.loadBalancing, balancing);
+    const sticky = form.check('stickySessions', 'Keep each visitor on the same server', site.stickySessions, 'For sites that forget the sign-in or the shopping cart when a request reaches another server. Uses a cookie.');
+    const together = h('div', { class: 'fields', hidden: site.servers.length < 2 }, form.field('loadBalancing', 'Share the requests', policy), sticky.field);
+    const redirect = form.check('redirectToHttps', 'Send visitors from http:// to https://', site.redirectToHttps, 'Needs a certificate for the site\'s name in the Windows certificate store.');
+    const path = h('input', { value: site.path });
+    const strip = form.check('stripPath', 'Remove this path before passing requests on', site.stripPath);
+    const originalHost = form.check('sendOriginalHost', 'Tell the server which name the visitor used', site.sendOriginalHost, 'Switch off if the server only answers to its own name.');
+    const anyCertificate = form.check('acceptAnyCertificate', 'Accept any certificate from https:// servers', site.acceptAnyCertificate, 'For servers with a self-signed certificate. The connection to them is encrypted, but not checked.');
+    const timeout = number(site.timeoutSeconds, 1, 86400);
+    const check = form.check('healthCheck.enabled', 'Check regularly whether the servers are up', site.healthCheck.enabled);
+    const healthPath = h('input', { value: site.healthCheck.path });
+    const interval = number(site.healthCheck.intervalSeconds, 2, 3600);
+    const strict = form.check('healthCheck.requireSuccess', 'Only a success (status 200 to 299) counts as up', site.healthCheck.requireSuccess, 'Otherwise a sign-in page or a redirect is fine too, and only errors of the server (500 and above) count as down.');
+
+    read = () => ({
+      ...site,
+      name: name.value,
+      hosts: readLines(hosts),
+      servers: servers.read(),
+      loadBalancing: policy.value,
+      stickySessions: sticky.control.checked,
+      redirectToHttps: redirect.control.checked,
+      path: path.value,
+      stripPath: strip.control.checked,
+      sendOriginalHost: originalHost.control.checked,
+      acceptAnyCertificate: anyCertificate.control.checked,
+      timeoutSeconds: timeout.valueAsNumber || 0,
+      healthCheck: { enabled: check.control.checked, path: healthPath.value, intervalSeconds: interval.valueAsNumber || 0, requireSuccess: strict.control.checked },
+    });
+
+    return [
+      form.field('name', 'Name', name, 'For this page, the rules and the log.'),
+      form.field('hosts', 'Host names', hosts, 'What visitors type into their browser, one name per line: intranet.example.com, *.example.com for all names below it, or * for any name.'),
+      servers.element,
+      together,
+      redirect.field,
+      h('details', { class: 'more' }, h('summary', {}, 'More settings'), h('div', { class: 'fields' },
+        form.field('path', 'Path', path, 'With /app, only addresses that start with /app belong to this site. / means everything.'), strip.field,
+        originalHost.field, anyCertificate.field,
+        form.field('timeoutSeconds', 'Give up after this many seconds without data', timeout, 'Also closes WebSockets that are silent for so long.'),
+        check.field,
+        h('div', { class: 'side-by-side' },
+          form.field('healthCheck.path', 'Page to check', healthPath),
+          form.field('healthCheck.intervalSeconds', 'Seconds between checks', interval)),
+        strict.field)),
+    ];
+  }, () => save(config => {
+    const edited = read();
+    config.sites[index ?? config.sites.length] = edited;
+    if (index !== undefined) {
+      renameInRules(config, site, edited);
+    }
+
+    forgetInRules(config);
+  }, isSame), () => `sites[${index ?? state.config.sites.length}].`);
+}
+
+/** Rules refer to sites and servers by name and address. They follow when one of them is changed. */
+function renameInRules(config, old, edited) {
+  for (const rule of config.rules) {
+    rule.sites = rule.sites.map(name => name === old.name ? edited.name.trim() : name);
+    if (old.servers.length === edited.servers.length) {
+      rule.servers = rule.servers.map(address => {
+        const position = old.servers.findIndex(server => server.address === address);
+        return position < 0 ? address : edited.servers[position].address.trim();
+      });
+    }
+  }
+}
+
+/** The list of servers in the editor. */
+function serverRows(form, servers, testOptions, onchange) {
+  const rows = h('div', { class: 'fields' });
+
+  function add(server) {
+    const address = h('input', { value: server.address, placeholder: 'http://10.0.0.11:8080', 'aria-label': 'Address of the server' });
+    const enabled = h('input', { type: 'checkbox', checked: server.enabled });
+    const answer = h('div', { class: 'answer', role: 'status' });
+    const test = h('button', { type: 'button', onclick: () => busy(test, async () => {
+      fill(answer, h('span', { class: 'quiet-text' }, 'Asking the server…'));
+      try {
+        const { ok, message } = await call('POST', '/api/test-server', { address: address.value, ...testOptions() });
+        fill(answer, icon(ok ? 'ok' : 'error'), h('span', {}, message));
+      } catch (error) {
+        fill(answer, icon('error'), h('span', {}, error.message));
+      }
+    }) }, 'Test');
+    const row = h('div', { class: 'server-row' }, address, h('label', { class: 'check' }, enabled, 'In use'), test,
+      iconButton('remove', 'Remove this server', () => {
+        row.remove();
+        onchange(rows.children.length);
+      }), answer);
+    row.read = () => ({ address: address.value, enabled: enabled.checked });
+    form.watch(() => `servers[${[...rows.children].indexOf(row)}]`, address, row);
+    rows.append(row);
+    onchange(rows.children.length);
+  }
+
+  // Calls onchange only once the editor is complete.
+  queueMicrotask(() => servers.forEach(add));
+  const addButton = h('button', { type: 'button', onclick: () => add({ address: '', enabled: true }) }, 'Add server');
+  const element = h('fieldset', {}, h('legend', {}, 'Servers'),
+    h('span', { class: 'quiet-text' }, 'Where the site really runs. With several servers, the proxy shares the requests between them and skips any that are down.'),
+    rows, h('div', { class: 'buttons' }, addButton));
+  form.watch('servers', addButton, element);
+  return { element, read: () => [...rows.children].map(row => row.read()) };
+}
