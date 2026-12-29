@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Http.Features;
@@ -59,14 +60,15 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
         finally
         {
             monitor.End();
-            trafficLog.Add(monitor.Add(new TrafficRecord
+            // Keep the dashboard's history path-only, including requests finishing across a reload.
+            var record = monitor.Add(new TrafficRecord
             {
                 Time = startTime,
                 Client = ClientOf(context).ToString(),
                 Method = context.Request.Method,
                 Scheme = context.Request.Scheme,
                 Host = context.Request.Host.Value ?? "",
-                Path = note.Snapshot.Active.LogQueryStrings ? context.Request.GetEncodedPathAndQuery() : context.Request.Path.ToUriComponent(),
+                Path = context.Request.Path.ToUriComponent(),
                 // If the visitor left before the answer began, no status was ever sent.
                 Status = note.Result == TrafficResult.VisitorLeft && !context.Response.HasStarted ? 0 : context.Response.StatusCode,
                 Result = note.Result ?? TrafficResult.ServerError,
@@ -76,8 +78,36 @@ internal sealed class ProxyPipeline(ConfigStore store, TrafficMonitor monitor, T
                 Sent = bytes.Sent,
                 Milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
                 Detail = note.Detail,
-            }), note.Snapshot.Config.Log.Enabled);
+            });
+            var settings = note.Snapshot.Config.Log;
+            if (settings.Enabled && settings.QueryStrings && context.Request.QueryString.HasValue)
+            {
+                record = record with { Path = WithParameterNames(record.Path, context.Request.QueryString) };
+            }
+
+            trafficLog.Add(record, settings.Enabled);
         }
+    }
+
+    // Values and bare query fragments can carry credentials. Only keep simple parameter names
+    // from name=value pairs, without decoding or changing the request sent to the backend.
+    private static string WithParameterNames(string path, QueryString query)
+    {
+        var result = new StringBuilder(path);
+        var parameters = query.Value.AsSpan(1);
+        foreach (var range in parameters.Split('&'))
+        {
+            var pair = parameters[range];
+            var equals = pair.IndexOf('=');
+            if (equals <= 0 || pair[..equals].ContainsAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"))
+            {
+                continue;
+            }
+
+            result.Append(result.Length == path.Length ? '?' : '&').Append(pair[..equals]);
+        }
+
+        return result.ToString();
     }
 
     /// <summary>

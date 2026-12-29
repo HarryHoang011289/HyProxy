@@ -1,7 +1,7 @@
 // The frame around all pages: signing in, the menu, notices, and asking the proxy for news every two seconds.
 import { h, fill, icon, drawWhenChanged } from './dom.js';
 import { busy, Form } from './form.js';
-import { ApiError, call, isSignedIn, onSignedOut, sessionSignal, useKey } from './api.js';
+import { ApiError, call, isSignedIn, noteActivity, onSignedOut, sessionSignal, useKey } from './api.js';
 import { forget, onSaved, refresh, state } from './state.js';
 import * as access from './access.js';
 import * as accounts from './accounts.js';
@@ -180,6 +180,9 @@ async function showSignIn(message) {
 onSignedOut(() => showSignIn('You have been signed out. This happens after an hour without use, after 12 hours in any case, and when the service restarts.'));
 onSaved(poll);
 window.addEventListener('hashchange', showPage);
+for (const event of ['pointerdown', 'keydown', 'input', 'wheel']) {
+  document.addEventListener(event, noteActivity, { capture: true, passive: true });
+}
 document.addEventListener('visibilitychange', () => document.hidden || poll());
 
 if (isSignedIn()) {

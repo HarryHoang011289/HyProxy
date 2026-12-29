@@ -30,7 +30,9 @@ internal sealed class AccountApi(AdminPassword password, AdminSessions sessions,
             return true;
         }
 
-        if (sessions.NameOf(KeyOf(context)) is not { } name)
+        // Background reads validate the session without extending an unattended sign-in.
+        var renew = context.Request.Method is "POST" or "PUT" or "DELETE" || context.Request.Headers["X-HyProxy-Activity"] == "1";
+        if (sessions.NameOf(KeyOf(context), renew) is not { } name)
         {
             return false;
         }
@@ -85,14 +87,15 @@ internal sealed class AccountApi(AdminPassword password, AdminSessions sessions,
             return Results.Ok(new { result.Key, Name = name });
         }
 
-        log.LogWarning(AppEvents.SignInFailed, "Somebody tried to sign in to the admin page with a wrong password.");
         if (result.Wait is { } wait)
         {
-            return Results.Json(new { Message = $"Too many wrong passwords. Try again in {Math.Ceiling(wait.TotalSeconds)} seconds." },
+            log.LogWarning(AppEvents.SignInFailed, "Too many attempts to sign in to the admin page.");
+            return Results.Json(new { Message = $"Too many attempts. Try again in {Math.Ceiling(wait.TotalSeconds)} seconds." },
                 statusCode: StatusCodes.Status429TooManyRequests);
         }
 
         // A mistyped user name may be a password. Do not put it in the audit log.
+        log.LogWarning(AppEvents.SignInFailed, "Somebody tried to sign in to the admin page with a wrong password.");
         audit.Record("—", "Sign-in failed");
         return Results.Json(new { Message = "The account name or password is not right." }, statusCode: StatusCodes.Status401Unauthorized);
     }
@@ -109,7 +112,7 @@ internal sealed class AccountApi(AdminPassword password, AdminSessions sessions,
         var (stamp, wait) = await sessions.CheckAsync(name, request.Current);
         if (stamp is null)
         {
-            return Results.BadRequest(new { Message = wait is null ? "The current password is not right." : "Too many wrong passwords. Wait a minute, then try again." });
+            return Results.BadRequest(new { Message = wait is null ? "The current password is not right." : "Too many attempts. Wait a minute, then try again." });
         }
 
         if (AdminPassword.FindProblem(request.New) is { } problem)

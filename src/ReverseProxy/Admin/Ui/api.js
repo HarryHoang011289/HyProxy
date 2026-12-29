@@ -5,6 +5,7 @@ const accountStorage = 'reverse-proxy-account';
 let key = sessionStorage.getItem(storage);
 let whenSignedOut = () => {};
 let session = new AbortController();
+let activityUntil = 0;
 
 export class ApiError extends Error {
   constructor(status, answer) {
@@ -24,9 +25,18 @@ export function onSignedOut(action) {
 export const currentName = () => sessionStorage.getItem(accountStorage) ?? 'admin';
 export const sessionSignal = () => session.signal;
 
+// Report genuine input once, on the next request. An old event from a suspended tab
+// must not renew the session when polling resumes. The server owns both deadlines.
+export function noteActivity(event) {
+  if (event.isTrusted && !event.repeat && !document.hidden && key !== null) {
+    activityUntil = performance.now() + 5000;
+  }
+}
+
 export function useKey(newKey, name = currentName()) {
   session.abort();
   session = new AbortController();
+  activityUntil = 0;
   key = newKey;
   if (key === null) {
     sessionStorage.removeItem(storage);
@@ -42,6 +52,8 @@ export async function call(method, path, body) {
   const { signal } = session;
   if (key !== null) {
     headers.Authorization = `Bearer ${key}`;
+    if (performance.now() < activityUntil) headers['X-HyProxy-Activity'] = '1';
+    activityUntil = 0;
   }
 
   if (body !== undefined) {

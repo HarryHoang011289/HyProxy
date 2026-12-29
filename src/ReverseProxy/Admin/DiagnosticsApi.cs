@@ -21,6 +21,11 @@ internal sealed class DiagnosticsApi(ConfigStore store)
     /// <summary>Asks a server for a page, the same way the proxy would.</summary>
     private async Task<IResult> TestServerAsync(TestServerRequest request, CancellationToken cancellationToken)
     {
+        if (request.AcceptAnyCertificate)
+        {
+            return Results.Json(new { Ok = false, Message = "HyProxy always verifies HTTPS certificates. Remove the legacy acceptAnyCertificate option and test again." }, ConfigJson.Options);
+        }
+
         // Reuse the normal checks, so the answer matches what saving would say.
         var site = new SiteConfig
         {
@@ -39,10 +44,6 @@ internal sealed class DiagnosticsApi(ConfigStore store)
 
         using var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false };
         ProxyApp.ConfigureClient(handler);
-        if (request.AcceptAnyCertificate)
-        {
-            handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, _) => true;
-        }
 
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
         using var message = HealthProbe.Test(tidy.Sites[0]);

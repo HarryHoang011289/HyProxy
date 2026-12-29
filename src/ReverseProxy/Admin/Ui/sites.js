@@ -13,7 +13,7 @@ const balancing = {
 
 const newSite = {
   name: '', hosts: [], path: '/', stripPath: false, redirectToHttps: false, servers: [{ address: '', enabled: true }],
-  loadBalancing: 'roundRobin', stickySessions: false, sendOriginalHost: true, acceptAnyCertificate: false, timeoutSeconds: 100,
+  loadBalancing: 'roundRobin', stickySessions: false, sendOriginalHost: true, timeoutSeconds: 100,
   healthCheck: { enabled: true, path: '/', intervalSeconds: 10, requireSuccess: false },
 };
 
@@ -145,7 +145,6 @@ function edit(index) {
       path: healthPath.value,
       requireSuccess: strict.control.checked,
       requestHeaders: parseHeaders(requestHeaders.value),
-      acceptAnyCertificate: anyCertificate.control.checked,
     }), rowCount => { together.hidden = rowCount < 2; });
     originals = servers.originals;
     const policy = select(site.loadBalancing, balancing);
@@ -155,7 +154,6 @@ function edit(index) {
     const path = h('input', { value: site.path });
     const strip = form.check('stripPath', 'Remove this path before passing requests on', site.stripPath);
     const originalHost = form.check('sendOriginalHost', 'Tell the server which name the visitor used', site.sendOriginalHost, 'Switch off if the server only answers to its own name.');
-    const anyCertificate = form.check('acceptAnyCertificate', 'Accept any certificate from https:// servers', site.acceptAnyCertificate, 'For servers with a self-signed certificate. The connection to them is encrypted, but not checked.');
     const timeout = number(site.timeoutSeconds, 1, 86400);
     const limit = number(site.requestsPerMinute ?? 0, 0, 1000000);
     const headerText = headers => lines(Object.entries(headers ?? {}).map(([name, value]) => name + ': ' + value));
@@ -177,7 +175,7 @@ function edit(index) {
       path: path.value,
       stripPath: strip.control.checked,
       sendOriginalHost: originalHost.control.checked,
-      acceptAnyCertificate: anyCertificate.control.checked,
+      acceptAnyCertificate: false,
       requestsPerMinute: limit.valueAsNumber || 0,
       requestHeaders: parseHeaders(requestHeaders.value),
       responseHeaders: parseHeaders(responseHeaders.value),
@@ -193,7 +191,7 @@ function edit(index) {
       redirect.field,
       h('details', { class: 'more' }, h('summary', {}, 'More settings'), h('div', { class: 'fields' },
         form.field('path', 'Path', path, 'With /app, only addresses that start with /app belong to this site. / means everything.'), strip.field,
-        originalHost.field, anyCertificate.field,
+        originalHost.field,
         form.field('timeoutSeconds', 'Give up after this many seconds without data', timeout, 'Also closes WebSockets that are silent for so long.'),
         form.field('requestsPerMinute', 'Requests per minute per client IP', limit, '0 means unlimited. Counts reset each minute on each proxy.'),
         form.field('requestHeaders', 'Set request headers', requestHeaders, 'One per line, for example X-Site: Intranet. These also go to health checks and manual tests. Keep secrets out of settings.'),
@@ -250,7 +248,7 @@ function serverRows(form, servers, testOptions, onchange) {
   queueMicrotask(() => servers.forEach(add));
   const addButton = h('button', { type: 'button', onclick: () => add({ address: '', enabled: true }) }, 'Add server');
   const element = h('fieldset', {}, h('legend', {}, 'Servers'),
-    h('span', { class: 'quiet-text' }, 'Where the site really runs. With several servers, the proxy shares the requests between them and skips any that are down.'),
+    h('span', { class: 'quiet-text' }, 'HyProxy shares requests between available servers. Each HTTPS server needs a valid certificate trusted by this computer.'),
     rows, h('div', { class: 'buttons' }, addButton));
   form.watch('servers', addButton, element);
   return { element, originals: () => [...rows.children].map(row => row.originalAddress), read: () => [...rows.children].map(row => row.read()) };

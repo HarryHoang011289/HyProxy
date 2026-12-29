@@ -43,6 +43,12 @@ internal static class Notices
 
         foreach (var site in config.Sites)
         {
+            if (site.AcceptAnyCertificate)
+            {
+                warnings.Add(new Notice("warning",
+                    $"{site.Name} still has acceptAnyCertificate enabled. HyProxy now verifies every HTTPS backend certificate. Check the servers and save this site to clear the old setting.", "sites"));
+            }
+
             var states = server.Proxy.ServersOf(site.Name);
             var down = states.Values.Count(state => state.State == "down");
             if (down > 0 && down == states.Count)
