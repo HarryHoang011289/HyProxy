@@ -39,6 +39,12 @@ internal sealed class TestProxy : IAsyncDisposable
         Sites = sites,
     };
 
+    public static ProxyConfig LoopbackConfig(params SiteConfig[] sites)
+    {
+        var config = Config(sites);
+        return config with { Listen = config.Listen with { Address = "127.0.0.1" } };
+    }
+
     public static SiteConfig Site(string name, params string[] servers) => new()
     {
         Name = name,

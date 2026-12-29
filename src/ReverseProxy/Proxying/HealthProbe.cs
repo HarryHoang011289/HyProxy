@@ -21,17 +21,21 @@ internal sealed class HealthProbe : IProbingRequestFactory
         var metadata = site.RequestHeaders.ToDictionary(pair => HeaderPrefix + pair.Key, pair => pair.Value);
         metadata[Strict] = site.HealthCheck.RequireSuccess.ToString();
         metadata["probe-host"] = HostFor(site) ?? "";
+        // Clearing the legacy exception should immediately recheck the site, even though TLS is always verified.
+        metadata["probe-legacy-accept-any-certificate"] = site.AcceptAnyCertificate.ToString();
         return metadata;
     }
 
     public static bool SamePolicy(ClusterConfig? before, ClusterConfig after) =>
         ReferenceEquals(before, after) ||
-        (before is not null && before.HealthCheck?.Active == after.HealthCheck?.Active &&
+        (before is not null && before.HttpClient == after.HttpClient && before.HealthCheck?.Active == after.HealthCheck?.Active &&
          before.Metadata!.Count == after.Metadata!.Count &&
          before.Metadata.All(pair => after.Metadata.GetValueOrDefault(pair.Key) == pair.Value));
 
+    // YARP has no request to identify a connection failure. Only accept a response tagged by this factory.
     public static bool IsCurrent(HttpResponseMessage? response, ClusterConfig cluster) =>
-        response?.RequestMessage?.Options.TryGetValue(Settings, out var requested) != true || SamePolicy(requested, cluster);
+        response is null ||
+        (response.RequestMessage?.Options.TryGetValue(Settings, out var requested) == true && SamePolicy(requested, cluster));
 
     public static bool RequireSuccess(ClusterConfig cluster) => cluster.Metadata?[Strict] == bool.TrueString;
 

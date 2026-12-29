@@ -56,6 +56,17 @@ def check_shared_rule(page, settings):
     assert saved["rules"][1]["servers"] == ["http://127.0.0.1:1"]
 
 
+def check_dashboard(page):
+    # One keystroke after sign-in marks one poll. No intervening clicks or form changes.
+    def live(request):
+        return "/api/live?" in request.url
+
+    with page.expect_request(lambda request: live(request) and request.headers.get("x-hyproxy-activity") == "1"):
+        page.keyboard.press("Tab")
+    idle = page.wait_for_event("request", predicate=live)
+    assert "x-hyproxy-activity" not in idle.headers
+
+
 def exercise(folder):
     exe = Path(__file__).resolve().parents[2] / "src/ReverseProxy/bin/Release/net10.0/ReverseProxy.dll"
     command = ["dotnet", str(exe), "--data", str(folder)]
@@ -70,6 +81,7 @@ def exercise(folder):
         "rules": [{"name": "Office only", "action": "block", "sites": ["intranet"]},
                   {"name": "Shared", "action": "block", "sites": ["Intranet", "Other"], "servers": ["http://127.0.0.1:1"]}],
     }
+    config["sites"][0]["acceptAnyCertificate"] = True
     settings = folder / "config.json"
     settings.write_text(json.dumps(config), encoding="utf-8")
     process = subprocess.Popen(command, env=environment)
@@ -96,11 +108,16 @@ def exercise(folder):
             page.goto(url)
             page.get_by_label("Password", exact=True).fill(password)
             page.get_by_role("button", name="Sign in").click()
+            legacy_warning = page.get_by_text("Intranet still has acceptAnyCertificate", exact=False)
+            expect(legacy_warning).to_be_visible()
+            check_dashboard(page)
             page.get_by_label("Chart period").select_option("day")
             expect(page.get_by_role("img", name="Requests per 900 seconds", exact=False)).to_be_visible()
             page.get_by_role("link", name="Sites", exact=True).click()
             page.get_by_role("button", name="Edit Intranet").click()
             page.get_by_text("More settings", exact=True).click()
+            expect(page.get_by_role("checkbox", name="Accept any certificate", exact=False)).to_have_count(0)
+            expect(page.get_by_role("dialog")).to_contain_text("valid certificate trusted by this computer")
             page.get_by_label("Requests per minute per client IP").fill("60")
             page.get_by_label("Set response headers").fill("X-Office: test")
             page.get_by_label("Set request headers").fill("X-Region: East\nx-region: West")
@@ -114,13 +131,15 @@ def exercise(folder):
                 test.click()
             assert probe.value.post_data_json == {
                 "address": "http://127.0.0.1:1", "hosts": ["intranet.example"], "sendOriginalHost": True,
-                "path": "/status", "requireSuccess": True, "requestHeaders": {"X-Region": "East"}, "acceptAnyCertificate": False,
+                "path": "/status", "requireSuccess": True, "requestHeaders": {"X-Region": "East"},
             }
             page.get_by_role("button", name="Save", exact=True).click()
             expect(page.get_by_role("dialog")).to_have_count(0)
             page.reload()
             expect(page.get_by_text("60 requests per minute", exact=False)).to_be_visible()
+            expect(legacy_warning).to_have_count(0)
             saved = json.loads(settings.read_text(encoding="utf-8"))
+            assert saved["sites"][0]["acceptAnyCertificate"] is False
             assert saved["rules"][0]["sites"] == ["Intranet"]
             assert saved["sites"][0]["responseHeaders"] == {"X-Office": "test"}
             try:
@@ -133,6 +152,12 @@ def exercise(folder):
             page.locator("nav").get_by_text("Accounts").click()
             expect(page.get_by_text("Audit history", exact=True)).to_be_visible()
             page.locator("nav").get_by_text("Settings").click()
+            logging = page.get_by_label("Write every request to a file")
+            queries = page.get_by_label("Include query parameter names in CSV files")
+            logging.uncheck()
+            expect(queries).to_be_disabled()
+            logging.check()
+            expect(queries).to_be_enabled()
             with page.expect_download() as download:
                 page.get_by_role("button", name="Export JSON").click()
             data = json.loads(download.value.path().read_text(encoding="utf-8"))

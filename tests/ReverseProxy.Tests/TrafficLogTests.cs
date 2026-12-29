@@ -48,6 +48,20 @@ public sealed class TrafficLogTests : IDisposable
         return file;
     }
 
+    // Trigger the writer's periodic timer without waiting ten real minutes.
+    private sealed class RetentionClock(ManualTime time) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => time.Now;
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+        public Action Tick { get; private set; } = null!;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Tick = () => callback(state);
+            return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+    }
+
     [Fact]
     public async Task Each_day_gets_a_file_with_one_line_per_request()
     {
@@ -121,6 +135,50 @@ public sealed class TrafficLogTests : IDisposable
         }
 
         Assert.Equal(["notes.txt", "traffic-2026-02-09.csv", "traffic-2026-03-10.csv"], Files());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Startup_and_periodic_cleanup_enforce_retention_without_any_traffic(bool enabled)
+    {
+        var settings = new LogSettings { Enabled = enabled, MaxTotalMegabytes = 10 };
+        Assert.Empty(_store.Save(_store.Current.Config with { Log = settings }, _store.Current.Version).Problems);
+        var now = _time.Now.UtcDateTime;
+        var expired = FileWith("traffic-2026-01-01.csv", now.AddDays(-68));
+        var excess = FileWith("traffic-2026-03-07.csv", now.AddDays(-3), megabytes: 6);
+        var recent = FileWith("traffic-2026-03-08.csv", now.AddDays(-2), megabytes: 6);
+        FileWith("notes.txt", now.AddDays(-60));
+
+        var clock = new RetentionClock(_time);
+        await using var log = new TrafficLog(_folder.Paths, _store, clock, NullLogger<TrafficLog>.Instance);
+        await Eventually.TrueAsync(() => !File.Exists(expired) && !File.Exists(excess));
+        Assert.True(File.Exists(recent));
+        Assert.Empty(_store.Save(_store.Current.Config with { Log = settings with { KeepDays = 1 } }, _store.Current.Version).Problems);
+        _time.Now = _time.Now.AddMinutes(10);
+        clock.Tick();
+        await Eventually.TrueAsync(() => !File.Exists(recent));
+        Assert.Equal(["notes.txt"], Files());
+        Assert.Equal(0, log.Dropped + log.WriteFailures + log.Discarded);
+    }
+
+    [Fact]
+    public async Task Idle_writer_releases_expired_file_and_resumes_on_a_later_request()
+    {
+        _time.Now = DateTimeOffset.UtcNow;
+        var clock = new RetentionClock(_time);
+        await using var log = new TrafficLog(_folder.Paths, _store, clock, NullLogger<TrafficLog>.Instance);
+        var old = Path.Combine(_folder.Paths.TrafficLogs, $"traffic-{_time.Now:yyyy-MM-dd}.csv");
+        log.Add(Record("/old"));
+        await Eventually.TrueAsync(() => File.Exists(old) && ReadWhileOpen(old).Contains("/old,"));
+
+        _time.Now = _time.Now.AddDays(31);
+        clock.Tick();
+        await Eventually.TrueAsync(() => !File.Exists(old));
+        var current = Path.Combine(_folder.Paths.TrafficLogs, $"traffic-{_time.Now:yyyy-MM-dd}.csv");
+        log.Add(Record("/new"));
+        await Eventually.TrueAsync(() => File.Exists(current) && ReadWhileOpen(current).Contains("/new,"));
+        Assert.Equal(0, log.Dropped + log.WriteFailures + log.Discarded);
     }
 
     [Fact]

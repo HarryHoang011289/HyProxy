@@ -30,7 +30,6 @@ public sealed class TrafficLog : IAsyncDisposable
 
     private StreamWriter? _file;
     private DateOnly _fileDay;
-    private DateTimeOffset _lastCleanup = DateTimeOffset.MinValue;
     private long _dropped;
     private long _writeFailures;
     private long _discarded;
@@ -139,13 +138,41 @@ public sealed class TrafficLog : IAsyncDisposable
 
     private async Task WriteAsync()
     {
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(10), _time);
         try
         {
-            while (await _queue.Reader.WaitToReadAsync(_deadline.Token))
+            CleanUp();
+            var tick = timer.WaitForNextTickAsync().AsTask();
+            while (true)
             {
+                // The writer owns the file even while idle. Keep one outstanding wait per source.
+                var ready = _queue.Reader.WaitToReadAsync(_deadline.Token).AsTask();
+                while (await Task.WhenAny(tick, ready) == tick)
+                {
+                    _deadline.Token.ThrowIfCancellationRequested();
+                    var today = DateOnly.FromDateTime(_time.GetLocalNow().DateTime);
+                    if (_file is not null && (!_store.Current.Config.Log.Enabled || _fileDay < today))
+                    {
+                        await CloseAsync();
+                    }
+
+                    CleanUp();
+                    tick = timer.WaitForNextTickAsync().AsTask();
+                    if (ready.IsCompleted)
+                    {
+                        break;
+                    }
+                }
+
+                if (!await ready)
+                {
+                    break;
+                }
+
                 var pending = 0;
                 try
                 {
+                    var previousFile = _file;
                     // Bound each batch so a steady stream still gets flushed and accounted for.
                     while (pending < 1024 && !_deadline.IsCancellationRequested && _queue.Reader.TryRead(out var record))
                     {
@@ -157,7 +184,11 @@ public sealed class TrafficLog : IAsyncDisposable
                     _deadline.Token.ThrowIfCancellationRequested();
                     await _file!.FlushAsync(_deadline.Token);
                     pending = 0;
-                    CleanUpNowAndThen();
+                    if (_file != previousFile)
+                    {
+                        CleanUp();
+                    }
+
                     Problem = null;
                 }
                 catch (OperationCanceledException) when (_deadline.IsCancellationRequested)
@@ -236,7 +267,6 @@ public sealed class TrafficLog : IAsyncDisposable
             }
 
             _fileDay = day;
-            _lastCleanup = DateTimeOffset.MinValue;
             return;
         }
     }
@@ -250,7 +280,7 @@ public sealed class TrafficLog : IAsyncDisposable
                 await _file.DisposeAsync();
             }
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // The disk is full; the lines in the buffer are lost either way.
         }
@@ -259,20 +289,30 @@ public sealed class TrafficLog : IAsyncDisposable
     }
 
     /// <summary>Deletes files that are too old, and the oldest ones when all files together are too big.</summary>
-    private void CleanUpNowAndThen()
+    private void CleanUp()
     {
-        var now = _time.GetUtcNow();
-        if (now - _lastCleanup < TimeSpan.FromMinutes(10))
+        try
         {
-            return;
+            var files = new DirectoryInfo(_paths.TrafficLogs).GetFiles("traffic-*.csv");
+            DeleteOldFiles(files, _store.Current.Config.Log);
         }
-
-        _lastCleanup = now;
-        var settings = _store.Current.Config.Log;
-        var oldest = now - TimeSpan.FromDays(settings.KeepDays);
-        var roomLeft = settings.MaxTotalMegabytes * 1024L * 1024L;
-        foreach (var file in new DirectoryInfo(_paths.TrafficLogs).GetFiles("traffic-*.csv").OrderByDescending(file => file.LastWriteTimeUtc))
+        catch (DirectoryNotFoundException)
         {
+            // A new installation may never have written a log.
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(AppEvents.TrafficLogFailed, "Could not check traffic log retention: {Problem}", ex.Message);
+        }
+    }
+
+    private void DeleteOldFiles(FileInfo[] files, LogSettings settings)
+    {
+        var oldest = _time.GetUtcNow() - TimeSpan.FromDays(settings.KeepDays);
+        var roomLeft = settings.MaxTotalMegabytes * 1024L * 1024L;
+        foreach (var file in files.OrderByDescending(file => file.LastWriteTimeUtc))
+        {
+            _deadline.Token.ThrowIfCancellationRequested();
             roomLeft -= file.Length;
             var inUse = _file?.BaseStream is FileStream open && open.Name == file.FullName;
             if (!inUse && (roomLeft < 0 || file.LastWriteTimeUtc < oldest.UtcDateTime))

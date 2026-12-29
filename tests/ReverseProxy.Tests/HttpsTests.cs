@@ -96,19 +96,31 @@ public sealed class HttpsTests : IDisposable
         Assert.Single(backend.Requests);
     }
 
-    [Fact]
-    public async Task Servers_with_https_must_have_a_trusted_certificate_unless_told_otherwise()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Https_backends_must_be_trusted_at_startup_and_after_a_legacy_setting_changes(bool legacy)
     {
         var certificate = _certificates.Add([_host]);
         using var secure = new SecureServer(certificate);
-        await using var proxy = await TestProxy.StartAsync(TestProxy.Config(TestProxy.Site("intranet", secure.Address) with { HealthCheck = new() { Enabled = false } }));
+        var site = TestProxy.Site("intranet", secure.Address) with
+        {
+            AcceptAnyCertificate = legacy,
+            HealthCheck = new() { IntervalSeconds = 3600 },
+        };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(site));
+        // Only the automatic probe has run, so a failed visitor request cannot mask a successful probe.
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, secure.Address) == "down");
         using var client = proxy.Client();
         using var response = await client.GetAsync(proxy.Url("intranet.example.com"), Token);
         Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
         Assert.StartsWith("HTTPS problem: ", (await proxy.LoggedAsync(_ => true)).Detail);
 
-        proxy.Change(config => config with { Sites = [config.Sites[0] with { AcceptAnyCertificate = true }] });
-        Assert.Equal("secure", await client.GetStringAsync(proxy.Url("intranet.example.com"), Token));
+        proxy.Change(config => config with { Sites = [site with { AcceptAnyCertificate = !legacy }] });
+        Assert.False(Assert.Single(proxy.Server.Store.Current.Active.Clusters).HttpClient!.DangerousAcceptAnyServerCertificate);
+        using var retried = await client.GetAsync(proxy.Url("intranet.example.com"), Token);
+        Assert.Equal(HttpStatusCode.BadGateway, retried.StatusCode);
+        Assert.StartsWith("HTTPS problem: ", (await proxy.LoggedAsync(record => record.Id > 1)).Detail);
     }
 
     /// <summary>A small web server with HTTPS.</summary>

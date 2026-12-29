@@ -26,6 +26,38 @@ public sealed class AccountTests
     }
 
     [Fact]
+    public async Task Only_operator_activity_extends_the_idle_timeout_and_it_cannot_revive_an_expired_session()
+    {
+        var clock = new ManualTime("2026-03-10T12:00:00Z");
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(), clock);
+        using var idle = Browser(proxy);
+        using var active = Browser(proxy);
+        await SignInAsync(idle);
+        await SignInAsync(active);
+
+        clock.Now += TimeSpan.FromMinutes(35);
+        foreach (var path in new[] { "/api/live?after=0", "/api/config", "/api/events", "/api/certificates" })
+        {
+            using var response = await idle.GetAsync(path, Token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+        active.DefaultRequestHeaders.Add("X-HyProxy-Activity", "1");
+        Assert.Equal(HttpStatusCode.OK, (await active.GetAsync("/api/live", Token)).StatusCode);
+        active.DefaultRequestHeaders.Remove("X-HyProxy-Activity");
+
+        clock.Now += TimeSpan.FromMinutes(26);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await idle.GetAsync("/api/live", Token)).StatusCode);
+        using var action = await active.PostAsJsonAsync("/api/test-access", new { client = "127.0.0.1", url = "https://office.example/" }, Token);
+        action.EnsureSuccessStatusCode();
+        clock.Now += TimeSpan.FromMinutes(35);
+        Assert.Equal(HttpStatusCode.OK, (await active.GetAsync("/api/live", Token)).StatusCode);
+
+        clock.Now += TimeSpan.FromMinutes(25);
+        active.DefaultRequestHeaders.Add("X-HyProxy-Activity", "1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await active.GetAsync("/api/live", Token)).StatusCode);
+    }
+
+    [Fact]
     public async Task Only_the_owner_can_manage_administrators_and_removal_revokes_sessions()
     {
         await using var proxy = await TestProxy.StartAsync(TestProxy.Config());

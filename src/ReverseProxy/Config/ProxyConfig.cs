@@ -59,7 +59,7 @@ public sealed record SiteConfig
     /// <summary>Passes on the host name the visitor used, instead of the server's own name.</summary>
     public bool SendOriginalHost { get; init; } = true;
 
-    /// <summary>Skips the certificate check on https:// servers.</summary>
+    /// <summary>Legacy setting retained to warn administrators until they resave the site. Never disables TLS validation.</summary>
     public bool AcceptAnyCertificate { get; init; }
 
     /// <summary>How long a request or WebSocket may go without any data moving.</summary>
@@ -130,7 +130,7 @@ public sealed record LogSettings
 {
     public bool Enabled { get; init; } = true;
 
-    /// <summary>Off by default, because query strings often carry tokens and personal data.</summary>
+    /// <summary>Include query parameter names in CSV files only. Never record the values.</summary>
     public bool QueryStrings { get; init; }
 
     public int KeepDays { get; init; } = 30;

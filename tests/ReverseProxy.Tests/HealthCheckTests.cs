@@ -1,10 +1,51 @@
 using ReverseProxy.Config;
+using ReverseProxy.Proxying;
+using Yarp.ReverseProxy.Model;
 
 namespace ReverseProxy.Tests;
 
 public class HealthCheckTests
 {
     private const string Host = "intranet.example.com";
+
+    [Fact]
+    public void A_delayed_success_is_discarded_if_only_the_TLS_policy_changed()
+    {
+        var site = TestProxy.Site("intranet", "https://127.0.0.1:8443");
+        var cluster = Assert.Single(new ActiveConfig(TestProxy.Config(site)).Clusters);
+        var previous = cluster with { HttpClient = cluster.HttpClient! with { DangerousAcceptAnyServerCertificate = true } };
+        var current = cluster with { HttpClient = cluster.HttpClient! with { DangerousAcceptAnyServerCertificate = false } };
+        using var client = new HttpMessageInvoker(new SocketsHttpHandler());
+        var destination = new DestinationModel(Assert.Single(cluster.Destinations!).Value);
+        using var request = new HealthProbe().CreateRequest(new ClusterModel(previous, client), destination);
+        using var success = new HttpResponseMessage { RequestMessage = request };
+
+        // An equivalent reload leaves a pending probe valid. Turning validation back on invalidates it.
+        Assert.True(HealthProbe.IsCurrent(success, previous with { HttpClient = previous.HttpClient! with { } }));
+        Assert.False(HealthProbe.IsCurrent(success, current));
+        Assert.False(HealthProbe.SamePolicy(previous, current));
+        using var untagged = new HttpResponseMessage();
+        Assert.False(HealthProbe.IsCurrent(untagged, current));
+        Assert.True(HealthProbe.IsCurrent(null, current)); // Connection failures have no response.
+    }
+
+    [Fact]
+    public async Task Clearing_the_legacy_certificate_exception_rechecks_health_immediately()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var site = TestProxy.Site("intranet", backend.Address) with
+        {
+            AcceptAnyCertificate = true,
+            HealthCheck = new() { IntervalSeconds = 3600 },
+        };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(site));
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, backend.Address) == "up");
+
+        backend.HealthStatus = 500;
+        proxy.Change(settings => settings with { Sites = [site with { AcceptAnyCertificate = false }] });
+        await Eventually.TrueAsync(() => Servers.StateOf(proxy, backend.Address) == "down");
+        Assert.Equal(2, backend.HealthChecks);
+    }
 
     [Fact]
     public async Task The_check_page_decides_which_servers_are_up()

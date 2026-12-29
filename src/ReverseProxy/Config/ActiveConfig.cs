@@ -27,14 +27,12 @@ public sealed class ActiveConfig
         _sites = config.Sites.ToDictionary(site => site.Name, StringComparer.OrdinalIgnoreCase);
         Routes = [.. config.Sites.SelectMany(site => site.Hosts.Select(host => ToRoute(site, host)))];
         Clusters = [.. config.Sites.Select(ToCluster)];
-        LogQueryStrings = config.Log.QueryStrings;
     }
 
     public AddressList AllowedClients { get; }
     public RuleSet Rules { get; }
     public IReadOnlyList<RouteConfig> Routes { get; }
     public IReadOnlyList<ClusterConfig> Clusters { get; }
-    public bool LogQueryStrings { get; }
 
     public SiteConfig? FindSite(string? name) => name is null ? null : _sites.GetValueOrDefault(name);
 
@@ -134,7 +132,8 @@ public sealed class ActiveConfig
         },
         HttpClient = new HttpClientConfig
         {
-            DangerousAcceptAnyServerCertificate = site.AcceptAnyCertificate,
+            // Older files can request the retired exception. Always use platform certificate validation.
+            DangerousAcceptAnyServerCertificate = false,
             // Latin-1 maps every byte to one character and back, so unusual header bytes
             // (file names with accents, for example) pass through unchanged.
             RequestHeaderEncoding = "latin1",

@@ -31,6 +31,8 @@ Variables set in an interactive shell only affect programs launched from that sh
 
 The publisher writes a validated JSON export, including sites, server addresses, rules, the client allowlist, logging options and custom headers. Keep secrets out of custom headers and URLs. Admin accounts and passwords, keys, TLS certificates, logs, audit records and backup files stay local. Each follower substitutes its own `listen` section before validating and saving. For example, a follower must enable HTTPS if a shared site requires HTTPS redirection.
 
+Each machine verifies its own HTTPS backend connections. Configure certificate trust on every follower before upgrading. If the dashboard warns about a legacy `acceptAnyCertificate` setting, review the backend and save the site on the publisher to clear it across the group.
+
 Followers reject dashboard edits, imports and restores. To change a follower's local ports, stop the service, edit only `listen` in the local file and restart it. An active follower overwrites changes to its local file on the next successful synchronization.
 
 ## Timing and recovery

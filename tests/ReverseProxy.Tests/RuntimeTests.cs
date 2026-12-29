@@ -79,10 +79,10 @@ public sealed class RuntimeTests
             RequestHeaders = new Dictionary<string, string> { ["X-Request"] = value },
             ResponseHeaders = new Dictionary<string, string> { ["X-Response"] = value },
         };
-        await using var proxy = await TestProxy.StartAsync(TestProxy.Config(Site("first")));
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(Site("first")));
         using var visitor = proxy.Client();
         visitor.DefaultRequestHeaders.Add("X-Request", "from visitor");
-        var pending = visitor.GetAsync(proxy.Url(Host, "/one?private"), Token);
+        var pending = visitor.GetAsync(proxy.Url(Host, "/one?private=hidden"), Token);
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5), Token);
@@ -94,12 +94,16 @@ public sealed class RuntimeTests
         }
 
         using var first = await pending;
-        using var second = await visitor.GetAsync(proxy.Url(Host, "/two?public"), Token);
+        using var second = await visitor.GetAsync(proxy.Url(Host, "/two?public=value"), Token);
         Assert.Equal("first", Assert.Single(first.Headers.GetValues("X-Response")));
         Assert.Equal("next", Assert.Single(second.Headers.GetValues("X-Response")));
         Assert.Equal(["first", "next"], backend.Requests.Select(request => request.Headers["X-Request"]));
         Assert.Equal("/one", (await proxy.LoggedAsync(record => record.Path.StartsWith("/one"))).Path);
-        Assert.Equal("/two?public", (await proxy.LoggedAsync(record => record.Path.StartsWith("/two"))).Path);
+        Assert.Equal("/two", (await proxy.LoggedAsync(record => record.Path.StartsWith("/two"))).Path);
+        await proxy.StopAsync();
+        var csv = string.Join("\n", Directory.GetFiles(proxy.Server.Paths.TrafficLogs, "traffic-*.csv").Select(File.ReadAllText));
+        Assert.Contains(",/one,200,", csv);
+        Assert.Contains(",/two?public,200,", csv);
     }
 
     [Fact]

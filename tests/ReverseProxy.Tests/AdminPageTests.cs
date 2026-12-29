@@ -279,6 +279,46 @@ public class AdminPageTests
     }
 
     [Fact]
+    public async Task Legacy_TLS_exceptions_are_visible_until_removed_and_cannot_disable_manual_validation()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var site = TestProxy.Site("intranet", backend.Address) with { AcceptAnyCertificate = true, HealthCheck = new() { Enabled = false } };
+        await using var proxy = await TestProxy.StartAsync(TestProxy.LoopbackConfig(site));
+        using var browser = await SignInAsync(proxy);
+        async Task<bool> WarnedAsync() => (await GetAsync(browser, "/api/live"))["notices"]!.AsArray()
+            .Any(notice => (string?)notice!["level"] == "warning" && ((string)notice["text"]!).Contains("intranet still has acceptAnyCertificate"));
+
+        Assert.True(await WarnedAsync());
+        var result = await PostAsync(browser, "/api/test-server", new { address = backend.Address, acceptAnyCertificate = true });
+        Assert.False((bool)result["ok"]!);
+        Assert.Contains("always verifies HTTPS certificates", (string?)result["message"]);
+        Assert.Empty(backend.Probes);
+        Assert.True(await WarnedAsync());
+        proxy.Change(config => config with { Sites = [site with { AcceptAnyCertificate = false }] });
+        Assert.False(await WarnedAsync());
+    }
+
+    [Fact]
+    public async Task The_dashboard_never_retains_queries_across_log_setting_changes()
+    {
+        await using var backend = await TestBackend.StartAsync();
+        var config = TestProxy.LoopbackConfig(TestProxy.Site("intranet", backend.Address));
+        await using var proxy = await TestProxy.StartAsync(config with { Log = new() { QueryStrings = true } });
+        using var browser = await SignInAsync(proxy);
+        using var visitor = proxy.Client();
+        await visitor.GetStringAsync(proxy.Url("intranet.example.com", "/one?token=secret"), Token);
+        await proxy.LoggedAsync(record => record.Id == 1);
+        Assert.Equal("/one", (string?)(await GetAsync(browser, "/api/live"))["requests"]![0]!["path"]);
+        proxy.Change(current => current with { Log = new() { Enabled = false, QueryStrings = true } });
+        await visitor.GetStringAsync(proxy.Url("intranet.example.com", "/two?color=blue"), Token);
+        await proxy.LoggedAsync(record => record.Id == 2);
+        proxy.Change(current => current with { Log = new() { QueryStrings = false } });
+        var live = await GetAsync(browser, "/api/live");
+        Assert.Equal(["/one", "/two"], live["requests"]!.AsArray().Select(item => (string?)item!["path"]));
+        Assert.DoesNotContain("secret", live.ToJsonString());
+    }
+
+    [Fact]
     public async Task Manual_checks_apply_probe_settings_and_validate_headers()
     {
         await using var backend = await TestBackend.StartAsync();

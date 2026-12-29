@@ -75,7 +75,10 @@ function logForm() {
   let queries;
   return section('log', 'Traffic log', form => {
     enabled = form.check('log.enabled', 'Write every request to a file', log.enabled);
-    queries = form.check('log.queryStrings', 'Include what follows the ? in addresses', log.queryStrings, 'Off by default, because it often contains passwords, tokens or personal data.');
+    queries = form.check('log.queryStrings', 'Include query parameter names in CSV files', log.queryStrings, 'Values are omitted. The Traffic page always hides the entire query string.');
+    const updateQueries = () => { queries.control.disabled = !enabled.control.checked; };
+    enabled.control.addEventListener('change', updateQueries);
+    updateQueries();
     return [
       h('p', { class: 'quiet-text' }, 'One CSV file per day, for Excel or any log tool, in ', h('code', {}, state.live.logFolder)),
       enabled.field, queries.field,

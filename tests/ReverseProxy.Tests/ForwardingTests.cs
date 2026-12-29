@@ -291,15 +291,32 @@ public class ForwardingTests
     }
 
     [Theory]
-    [InlineData(false, "/x")]
-    [InlineData(true, "/x?token=secret")]
-    public async Task Query_strings_are_only_logged_on_request(bool log, string expected)
+    [InlineData(false, true, null)]
+    [InlineData(true, false, "/x")]
+    [InlineData(true, true, "/x?color&token&color&api_key")]
+    public async Task Only_opted_in_csv_files_get_parameter_names_and_values_are_never_recorded(bool enabled, bool queries, string? csvPath)
     {
         await using var backend = await TestBackend.StartAsync();
-        await using var proxy = await StartProxyAsync(backend, changeAll: config => config with { Log = new() { QueryStrings = log } });
+        var config = TestProxy.LoopbackConfig(TestProxy.Site("intranet", backend.Address));
+        await using var proxy = await TestProxy.StartAsync(config with { Log = new() { Enabled = enabled, QueryStrings = queries } });
         using var client = proxy.Client();
-        await client.GetAsync(proxy.Url(Host, "/x?token=secret"), Token);
-        Assert.Equal(expected, (await proxy.LoggedAsync(_ => true)).Path);
+        const string target = "/x?color=blue&token=secret&color=green&api_key=private&bareSecret&=hidden";
+        await client.GetStringAsync(proxy.Url(Host, target), Token);
+        Assert.Equal(target, Assert.Single(backend.Requests).Target);
+        Assert.Equal("/x", (await proxy.LoggedAsync(_ => true)).Path);
+
+        await proxy.StopAsync();
+        var folder = proxy.Server.Paths.TrafficLogs;
+        if (csvPath is null)
+        {
+            Assert.False(Directory.Exists(folder));
+            return;
+        }
+
+        var csv = await File.ReadAllTextAsync(Assert.Single(Directory.GetFiles(folder, "traffic-*.csv")), Token);
+        Assert.Contains($",{csvPath},200,", csv);
+        Assert.DoesNotContain("secret", csv, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("private", csv);
     }
 
     [Fact]

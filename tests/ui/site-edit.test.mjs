@@ -88,7 +88,33 @@ test('headers preserve punctuation and reject duplicate names', () => {
 
 globalThis.sessionStorage = { getItem: () => null, removeItem() {}, setItem() {} };
 const { state, remember, save, replaceConfig, refresh, forget } = await import('../../src/ReverseProxy/Admin/Ui/state.js');
-const { ApiError, call, useKey } = await import('../../src/ReverseProxy/Admin/Ui/api.js');
+const { ApiError, call, noteActivity, useKey } = await import('../../src/ReverseProxy/Admin/Ui/api.js');
+
+test('polling reports only fresh operator activity once, within the current session', async t => {
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  globalThis.document = { hidden: false };
+  t.after(() => { forget(); delete globalThis.document; });
+  const poll = () => call('GET', '/api/live');
+  t.mock.method(globalThis, 'fetch', async (_, { headers }) => Response.json(headers['X-HyProxy-Activity'] === '1'));
+  useKey('one');
+  noteActivity({ isTrusted: false });
+  noteActivity({ isTrusted: true, repeat: true });
+  assert.equal(await poll(), false);
+  document.hidden = true;
+  noteActivity({ isTrusted: true });
+  document.hidden = false;
+  assert.equal(await poll(), false);
+  noteActivity({ isTrusted: true });
+  assert.equal(await poll(), true);
+  assert.equal(await poll(), false);
+  noteActivity({ isTrusted: true });
+  now += 6000;
+  assert.equal(await poll(), false);
+  noteActivity({ isTrusted: true });
+  useKey('two');
+  assert.equal(await poll(), false);
+});
 
 test('a broken settings response cannot publish live status without matching settings', async t => {
   forget();

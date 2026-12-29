@@ -86,6 +86,12 @@ Don't open port 8080 in the Windows firewall. That way, nobody gets around the p
 
 The servers see the proxy's address as the client. The visitor's real address is in the `X-Forwarded-For` header. `X-Forwarded-Proto` and `X-Forwarded-Host` hold the original `http` or `https` and host name. To see visitors' addresses in the IIS log, open *Logging*, *Select Fields* in IIS Manager and add the request header `X-Forwarded-For`.
 
+### HTTPS connections to your servers
+
+HyProxy verifies the certificate of every HTTPS backend when forwarding requests, running health checks and using *Test*. Use a certificate valid for the requested host and issued by a CA that the service trusts on this machine. If you use a private CA, configure trust on every proxy in the group.
+
+Older files with `acceptAnyCertificate: true` still load. This setting no longer disables certificate checks. A dashboard warning remains until you edit and save that site or remove the setting. Saving the site triggers a fresh health check when checks are enabled. Responses from probes using a previous TLS policy are discarded.
+
 ### Per-site limits and headers
 
 In *Sites → Edit → More settings*, set *Requests per minute per client IP*. Zero (the default) disables limiting. Counts use fixed UTC minutes on each proxy. A client over its limit gets HTTP 429 with `Retry-After`. Clients behind the same NAT share a quota. Backend retries count once. At 100,000 distinct limited site and client pairs in a minute, new pairs must wait until the next minute.
@@ -159,11 +165,15 @@ List all of them in the site's settings and choose how to share the requests: ea
 
 The files are in `C:\ProgramData\ReverseProxy\logs`, one per day: `traffic-2026-12-29.csv`. They contain the time, client, request, result, site, server, bytes received and sent, and duration. Files are deleted after 30 days, or earlier if they take up more than 5000 MB together. Both limits are under *Settings*.
 
-What follows the `?` in an address is left out by default, because it often contains passwords or tokens.
+HyProxy checks both limits at startup, every ten minutes and when opening a new file. Checks continue while the proxy is idle or file logging is off. A file held open by another application may have to wait for the next check.
+
+The dashboard always omits the query string. CSV files omit it by default. To record parameter names, turn on *Settings → Traffic log → Include query parameter names in CSV files* (`log.queryStrings`). For example, `/items?color=blue&token=abc` appears as `/items?color&token`. HyProxy keeps only names made of ASCII letters, digits, dots, hyphens and underscores from `name=value` pairs. It omits values and bare fragments. Requests already in progress keep their original logging settings. Existing files keep their original contents until they expire.
 
 In Excel, open the files with *Data*, *From Text/CSV*. If Excel refuses today's file because the proxy is still writing to it, copy the file and open the copy.
 
 ## Managing the proxy
+
+Sessions expire after one hour without operator activity and after 12 hours in all cases. Automatic refreshes alone do not extend a session. Five consecutive failed sign-in or current-password checks for one account trigger a one-minute wait for that account. A successful check or 15 minutes without a failure clears its count. Each proxy also limits total password checks across all accounts to 30 in a rolling minute.
 
 - **Traffic** shows counts for ten minutes, one hour or 24 hours. The longer views also show HTTP request count, mean duration and bytes transferred. History uses fixed intervals in memory and resets on service restart. CSV files remain available independently.
 - **Accounts** lets the built-in `admin` create or remove named administrators. Each can view traffic, edit settings and change their own password. A removed account loses access immediately. The latest 200 dashboard actions are kept locally. Use *Refresh* to update the list. Manual file edits appear in the Windows event log separately.
@@ -175,6 +185,8 @@ In Excel, open the files with *Data*, *From Text/CSV*. If Excel refuses today's 
 Before upgrading, keep a copy of your old settings with the previous executable. Older releases reject new JSON fields, so use the matching backup if you roll back.
 
 ### Upgrade and recovery
+
+**Before upgrading**, check sites using `acceptAnyCertificate`. Replace invalid backend certificates or configure trust first. Otherwise those HTTPS connections will fail after the upgrade. Review older traffic logs separately if query logging was enabled, since those files may contain sensitive values.
 
 1. Check for duplicate JSON properties and site paths with empty segments, semicolons or trailing dots. The new validator rejects these. Correct them before upgrading. No new settings fields are required.
 2. If `config.json` is missing on an existing installation, restore a reviewed copy from `config.last-good.json` or `backups` in `C:\ProgramData\ReverseProxy`. Verify local ports and run `ReverseProxy.exe check`. A running publisher keeps its last valid settings and pauses publication until repaired. A follower without any usable local copy needs restored listener settings and a restart. Initialize local settings on each machine before enabling synchronization.
