@@ -84,11 +84,15 @@ public class ConfigCheckTests
     [InlineData("", "/")]
     [InlineData("app/", "/app")]
     [InlineData("/app/v1/", "/app/v1")]
+    [InlineData("/.well-known/v1.2", "/.well-known/v1.2")]
     public void Site_paths_are_tidied(string typed, string tidy) => Assert.Equal(tidy, Tidy(Good with { Path = typed }).Path);
 
     [Theory]
     [InlineData("/a//b")]
     [InlineData("/a/../b")]
+    [InlineData("/team;blue")]
+    [InlineData("/team.")]
+    [InlineData("/team./members")]
     [InlineData("/a b")]
     [InlineData("/a*")]
     [InlineData("/{x}")]
@@ -163,6 +167,9 @@ public class ConfigCheckTests
 
     [Theory]
     [InlineData("""{"allowedClient": []}""", "\"allowedClient\" is not a known setting")]
+    [InlineData("""{"sites": [], "sites": []}""", "sites")]
+    [InlineData("""{"listen": {"httpPort": 80, "httpPort": 8080}}""", "httpPort")]
+    [InlineData("""{"sites": [{"requestHeaders": {"X-Test": "a", "X-Test": "b"}}]}""", "X-Test")]
     [InlineData("""{"sites": [{"name": "A", "loadBalancing": "random"}]}""", "sites[0].loadBalancing")]
     [InlineData("""{"rules": [{"action": 1}]}""", "rules[0].action")]
     [InlineData("""{"allowedClients": null}""", "allowedClients")]

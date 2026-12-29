@@ -47,6 +47,12 @@ internal sealed class ConfigSync : IDisposable
         {
             if (IsFollower)
             {
+                if (store.MissingFollowerSettings)
+                {
+                    Report("Restore config.json with the correct local listener settings and restart the follower.");
+                    return;
+                }
+
                 var bytes = File.ReadAllBytes(path);
                 if (!stopping.IsCancellationRequested)
                 {

@@ -1,4 +1,4 @@
-using System.Globalization;
+using ReverseProxy.Access;
 
 namespace ReverseProxy.Config;
 
@@ -76,16 +76,7 @@ public sealed partial class ConfigCheck
         }
 
         var wildcard = host.StartsWith("*.", StringComparison.Ordinal);
-        var name = wildcard ? host[2..] : host;
-        try
-        {
-            // Names with accents travel over the network in their "xn--" form.
-            name = new IdnMapping().GetAscii(name);
-        }
-        catch (ArgumentException)
-        {
-            name = "";
-        }
+        var name = HostPattern.CanonicalHost(wildcard ? host[2..] : host);
 
         var valid = name.Length is > 0 and <= 253 && name.Split('.').All(label =>
             label.Length is > 0 and <= 63 && label.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
@@ -107,10 +98,11 @@ public sealed partial class ConfigCheck
     private string CheckSitePath(string path, string field)
     {
         path = "/" + path.Trim().Trim('/');
-        if (path.Contains("//") || path.Split('/').Any(part => part is "." or "..")
-            || !path.All(c => char.IsLetterOrDigit(c) || PathCharacters.Contains(c)))
+        // A route must match both interpretations of its own prefix, just like a live request.
+        if (!path.All(c => char.IsLetterOrDigit(c) || PathCharacters.Contains(c))
+            || RequestPath.From(path, path).Lenient != path)
         {
-            Problem(field, "Enter a path such as / or /app. Spaces, *, ?, % and \\ are not allowed.");
+            Problem(field, "Enter a path such as / or /app. Avoid empty segments, trailing dots, semicolons, spaces, backslashes, *, ? and %.");
         }
 
         return path;

@@ -221,6 +221,12 @@ internal static class CommandLine
             return 0;
         }
 
+        if (ConfigFile.HasRecoveryData(paths))
+        {
+            Console.Error.WriteLine($"{paths.Config} is missing. Restore config.last-good.json or a backup before continuing.");
+            return 1;
+        }
+
         var config = new ProxyConfig();
         var allow = options.GetValueOrDefault("allow")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
         config = config with
@@ -242,7 +248,7 @@ internal static class CommandLine
         }
 
         Directory.CreateDirectory(paths.Data);
-        ConfigStore.WriteSafely(paths.Config, ConfigJson.Write(tidy));
+        ConfigFile.WriteSafely(paths.Config, ConfigJson.Write(tidy), overwrite: false);
         Console.WriteLine($"{paths.Config} was created.");
         return 0;
 

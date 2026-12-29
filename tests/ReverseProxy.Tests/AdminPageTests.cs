@@ -162,6 +162,24 @@ public class AdminPageTests
         Assert.Equal(96, live["metrics"]!["day"]!["counts"]!.AsArray().Count);
     }
 
+    [Theory]
+    [InlineData("sites")]
+    [InlineData("Sites")]
+    [InlineData("s\\u0069tes")]
+    public async Task Repeated_properties_in_a_save_request_are_rejected_before_any_settings_change(string repeated)
+    {
+        await using var proxy = await TestProxy.StartAsync(TestProxy.Config());
+        using var browser = await SignInAsync(proxy);
+        var store = proxy.Server.Store;
+        var before = store.Current;
+        var json = $$"""{"config":{"sites":[],"{{repeated}}":[]},"basedOn":"{{before.Version}}"}""";
+        using var body = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+        using var response = await browser.PutAsync("/api/config", body, Token);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Same(before, store.Current);
+        Assert.Empty(store.History());
+    }
+
     [Fact]
     public async Task Settings_can_be_changed_and_problems_name_their_field()
     {

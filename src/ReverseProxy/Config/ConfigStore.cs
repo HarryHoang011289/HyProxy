@@ -60,16 +60,23 @@ public sealed class ConfigStore : IDisposable
         _publisher = new ConfigPublisher(log);
         _sync = sync;
         Directory.CreateDirectory(paths.Data);
-        if (!File.Exists(paths.Config))
-        {
-            WriteSafely(paths.Config, ConfigJson.Write(new ProxyConfig()));
-        }
 
         string error;
         try
         {
             _seen = _file.Read();
-            if (ConfigSnapshot.TryRead(_seen ?? [], out var snapshot, out error))
+            // A missing local file must never seed a share or activate its sites on guessed ports.
+            if (_seen is null && !sync.Enabled && !ConfigFile.HasRecoveryData(paths))
+            {
+                ConfigFile.WriteSafely(paths.Config, ConfigJson.Write(new ProxyConfig()), overwrite: false);
+                _seen = _file.Read();
+            }
+
+            if (_seen is null)
+            {
+                error = "The settings file does not exist.";
+            }
+            else if (ConfigSnapshot.TryRead(_seen, out var snapshot, out error))
             {
                 _current = snapshot;
                 _file.RememberAsGood(snapshot.Config);
@@ -83,6 +90,7 @@ public sealed class ConfigStore : IDisposable
 
         _fileError = error;
         var lastGood = _file.LastGood();
+        MissingFollowerSettings = _sync.IsFollower && lastGood is null;
         _current = lastGood ?? ConfigSnapshot.Create(new ProxyConfig());
         _log.LogError(AppEvents.ConfigInvalid, "{File} can't be used: {Problem} Running with {Fallback}.", paths.Config, error,
             lastGood is null ? "empty settings" : "the last settings that worked");
@@ -91,6 +99,7 @@ public sealed class ConfigStore : IDisposable
     public ConfigSnapshot Current => _current;
     public string? FileError => _fileError;
     public ConfigSyncStatus SyncStatus => _sync.Status;
+    internal bool MissingFollowerSettings { get; }
 
     /// <summary>Delivered outside the writer lock, in commit order.</summary>
     public event Action<ConfigSnapshot>? Changed
@@ -189,8 +198,9 @@ public sealed class ConfigStore : IDisposable
         }
 
         _seen = bytes;
-        _fileError = null;
         Commit(after, where);
+        // Only resume publication once the repaired snapshot is visible.
+        _fileError = null;
         return true;
     }
 
@@ -250,6 +260,10 @@ public sealed class ConfigStore : IDisposable
             _history.Add(ConfigJson.Write(_current.Config));
             Commit(snapshot, "in config.json");
         }
+        else if (_fileError is not null)
+        {
+            _file.RememberAsGood(snapshot.Config);
+        }
 
         _seen = bytes;
         _fileError = null;
@@ -268,7 +282,8 @@ public sealed class ConfigStore : IDisposable
     {
         lock (_lock)
         {
-            if (!_sync.IsFollower || _stopping.IsCancellationRequested)
+            // Without a valid local copy we cannot know which ports belong to this machine.
+            if (!_sync.IsFollower || MissingFollowerSettings || _stopping.IsCancellationRequested)
             {
                 return false;
             }
@@ -341,7 +356,7 @@ public sealed class ConfigStore : IDisposable
 
     public void Dispose() => _stopping.Cancel();
 
-    // Kept for the existing command-line and password file callers.
+    // Kept for the existing admin file callers.
     internal static void WriteSafely(string file, byte[] content) => ConfigFile.WriteSafely(file, content);
 
     internal static T WhenFree<T>(Func<T> access) => ConfigFile.WhenFree(access);
