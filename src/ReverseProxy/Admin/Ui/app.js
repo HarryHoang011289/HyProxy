@@ -1,7 +1,7 @@
 // The frame around all pages: signing in, the menu, notices, and asking the proxy for news every two seconds.
 import { h, fill, icon, drawWhenChanged } from './dom.js';
 import { ask as confirmChange, busy, Form } from './form.js';
-import { ApiError, call, isSignedIn, noteActivity, onSignedOut, sessionSignal, useKey } from './api.js';
+import { ApiError, call, currentName, isSignedIn, noteActivity, onSignedOut, sessionSignal, useKey } from './api.js';
 import { forget, onSaved, refresh, state } from './state.js';
 import * as access from './access.js';
 import * as accounts from './accounts.js';
@@ -11,12 +11,20 @@ import * as settings from './settings.js';
 import * as sites from './sites.js';
 import * as traffic from './traffic.js';
 
-const pages = { traffic, sites, access, certificates, settings, accounts, events };
+const proxy = { traffic, sites, access, certificates };
+const system = { settings, accounts, events };
+const pages = { ...proxy, ...system };
 const interval = 2000;
 
 const main = h('main');
 const notices = h('ul', { class: 'notices' });
-const menu = h('nav', { 'aria-label': 'Pages' });
+const toggle = h('button', {
+  type: 'button', class: 'quiet square menu-toggle', 'aria-label': 'Pages', 'aria-controls': 'pages', 'aria-expanded': 'false',
+  onclick: () => toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true')),
+}, icon('bars'));
+const menu = h('nav', { id: 'pages', 'aria-label': 'Pages', onclick: event => {
+  if (event.target.closest('a')) toggle.setAttribute('aria-expanded', 'false');
+} });
 const version = h('span');
 let updatePage = () => {};
 let timer;
@@ -37,8 +45,12 @@ function showPage() {
   }
 
   const name = currentPage();
-  document.title = `${pages[name].title} - Reverse proxy`;
-  fill(menu, Object.entries(pages).map(([key, { title }]) => h('a', { href: `#${key}`, 'aria-current': key === name ? 'page' : null }, title)));
+  document.title = `${pages[name].title} – HyProxy`;
+  toggle.setAttribute('aria-expanded', 'false');
+  for (const link of menu.querySelectorAll('a')) {
+    if (link.hash === `#${name}`) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
   const content = h('div', { class: 'page' });
   updatePage = pages[name].open(content);
   fill(main, notices, content);
@@ -121,11 +133,19 @@ async function ask() {
 }
 
 function frame() {
+  const name = currentName();
+  const group = (label, items) => h('div', { class: 'nav-group' }, h('h2', {}, label),
+    Object.entries(items).map(([key, { title }]) => h('a', { href: `#${key}` }, icon(key), title)));
+  fill(menu, group('Proxy', proxy), group('System', system));
   return h('div', { class: 'frame' },
-    h('div', { class: 'menu' },
-      h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), 'Reverse proxy'),
+    h('aside', { class: 'menu' },
+      toggle,
+      h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), 'HyProxy'),
       menu,
-      h('div', { class: 'foot' }, version, h('button', { type: 'button', onclick: signOut }, 'Sign out'))),
+      h('div', { class: 'foot' },
+        h('span', { class: 'avatar', 'aria-hidden': 'true' }, name.charAt(0).toUpperCase()),
+        h('div', { class: 'identity' }, h('strong', { title: name }, name), version),
+        h('button', { type: 'button', class: 'quiet square', title: 'Sign out', 'aria-label': 'Sign out', onclick: signOut }, icon('signOut')))),
     main);
 }
 
@@ -138,13 +158,13 @@ async function signOut() {
 async function showSignIn(message) {
   forget();
   const session = sessionSignal();
-  document.title = 'Sign in - Reverse proxy';
+  document.title = 'Sign in – HyProxy';
   document.body.replaceChildren();
   const hello = await call('GET', '/api/hello').catch(error => error);
   if (session.aborted) return;
   const box = h('section');
   document.body.replaceChildren(h('div', { class: 'sign-in' }, box));
-  const brand = h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), h('h1', {}, 'Reverse proxy'));
+  const brand = h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '' }), h('h1', {}, 'HyProxy'));
   if (hello instanceof Error || !hello.passwordSet) {
     fill(box, brand,
       hello instanceof Error ? h('p', {}, hello.message) : [
@@ -160,6 +180,11 @@ async function showSignIn(message) {
   const username = h('input', { type: 'text', autocomplete: 'username', value: 'admin', required: true, maxlength: 40, spellcheck: 'false' });
   const password = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const button = h('button', { class: 'primary' }, 'Sign in');
+  brand.append(h('p', {}, 'Sign in to manage your reverse proxy.'));
+  const accountField = form.field('name', 'Account', username);
+  const passwordField = form.field('password', 'Password', password);
+  accountField.append(icon('account'));
+  passwordField.append(icon('lock'));
   fill(box, brand, message !== undefined && h('p', {}, message), h('form', {
     class: 'fields',
     onsubmit: event => {
@@ -173,7 +198,7 @@ async function showSignIn(message) {
         password.select();
       });
     },
-  }, form.field('name', 'Account', username), form.field('password', 'Password', password), h('div', {}, button)));
+  }, accountField, passwordField, button));
   password.focus();
 }
 

@@ -263,13 +263,7 @@ def check_site_countries(page, settings):
     expect(row).to_be_visible()
     totals = page.get_by_role("table", name="Traffic by country")
     expect(totals.get_by_role("row").filter(has_text="Unknown")).to_be_visible()
-    period = page.get_by_label("Chart period")
-    expect(period).to_have_value("live")
-    expect(page.get_by_text("All websites · Last 10 minutes")).to_be_visible()
-    period.select_option("hour")
-    expect(page.get_by_role("img", name="Requests per 60 seconds")).to_be_visible()
-    expect(page.get_by_text("All websites · Last 1 hour")).to_be_visible()
-    period.select_option("day")
+    page.get_by_role("radio", name="24 hours").check()
     expect(page.get_by_text("All websites · Last 24 hours")).to_be_visible()
     expect(totals).to_contain_text("Unknown")
 
@@ -487,6 +481,9 @@ def check_country_groups(page, settings):
 
 
 def check_dashboard(page):
+    period = page.get_by_role("group", name="Chart period")
+    expect(period.get_by_role("radio", name="10 minutes")).to_be_checked()
+
     # One keystroke after sign-in marks one poll. No intervening clicks or form changes.
     def live(request):
         return "/api/live?" in request.url
@@ -495,6 +492,31 @@ def check_dashboard(page):
         page.keyboard.press("Tab")
     idle = page.wait_for_event("request", predicate=live)
     assert "x-hyproxy-activity" not in idle.headers
+
+    period.get_by_role("radio", name="1 hour").check()
+    expect(page.get_by_role("img", name="Requests per 60 seconds")).to_be_visible()
+    page.keyboard.press("ArrowRight")
+    expect(period.get_by_role("radio", name="24 hours")).to_be_checked()
+    expect(page.get_by_role("img", name="Requests per 900 seconds")).to_be_visible()
+    page.get_by_role("button", name="Pause").click()
+    page.get_by_role("button", name="Continue").click()
+
+    # Narrow screens use a disclosure to reach the same pages.
+    desktop = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.emulate_media(color_scheme="dark")
+    menu = page.get_by_role("button", name="Pages")
+    expect(menu).to_have_attribute("aria-expanded", "false")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    menu.click()
+    page.get_by_role("navigation").get_by_role("link", name="Sites").click()
+    expect(page.get_by_role("heading", name="Sites", exact=True)).to_be_visible()
+    expect(menu).to_have_attribute("aria-expanded", "false")
+    page.reload()
+    expect(page.get_by_role("button", name="Edit Intranet")).to_be_visible()
+    page.set_viewport_size(desktop)
+    page.emulate_media(color_scheme="light")
+    expect(page.get_by_role("link", name="Sites", exact=True)).to_have_attribute("aria-current", "page")
 
 
 def exercise(folder):
@@ -539,12 +561,9 @@ def exercise(folder):
             page.goto(url)
             page.get_by_label("Password", exact=True).fill(password)
             page.get_by_role("button", name="Sign in").click()
+            check_dashboard(page)
             legacy_warning = page.get_by_text("Intranet still has acceptAnyCertificate", exact=False)
             expect(legacy_warning).to_be_visible()
-            check_dashboard(page)
-            page.get_by_label("Chart period").select_option("day")
-            expect(page.get_by_role("img", name="Requests per 900 seconds", exact=False)).to_be_visible()
-            page.get_by_role("link", name="Sites", exact=True).click()
             page.get_by_role("button", name="Edit Intranet").click()
             page.get_by_text("More settings", exact=True).click()
             expect(page.get_by_role("checkbox", name="Accept any certificate", exact=False)).to_have_count(0)
@@ -585,12 +604,10 @@ def exercise(folder):
             request = page.get_by_role("row").filter(has_text="GET intranet.example/")
             expect(request).to_contain_text("Blocked")
             expect(request).to_contain_text('By the rule "Office only"')
-            page.get_by_role("button", name="Pause").click()
             page.get_by_label("Find requests").fill("absent.example")
-            expect(page.get_by_text("None of the latest requests match.")).to_be_visible()
+            expect(page.get_by_text("No matching requests")).to_be_visible()
             page.get_by_label("Find requests").clear()
             expect(request).to_be_visible()
-            page.get_by_role("button", name="Continue").click()
 
             page.locator("nav").get_by_text("Accounts").click()
             expect(page.get_by_text("Audit history", exact=True)).to_be_visible()

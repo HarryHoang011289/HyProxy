@@ -1,6 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7" fill="#1b5fae"/>
-  <path d="M5 16h8c4 0 4-7 8-7h2M13 16c4 0 4 7 8 7h2" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>
-  <circle cx="25" cy="9" r="2.6" fill="#fff"/>
-  <circle cx="25" cy="23" r="2.6" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80">
+  <defs>
+    <linearGradient id="blue" x2=".25" y2="1">
+      <stop stop-color="#52ceff"/>
+      <stop offset=".5" stop-color="#1487ff"/>
+      <stop offset="1" stop-color="#184cde"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#043bbe" stop-opacity=".4"/>
+    </linearGradient>
+    <path id="tile" d="M40 1C58 1 67 1 73 7S79 22 79 40 79 67 73 73 58 79 40 79 13 79 7 73 1 58 1 40 1 13 7 7 22 1 40 1Z"/>
+  </defs>
+  <use href="#tile" fill="url(#blue)" stroke="url(#edge)" stroke-width="1.5"/>
+  <path d="M1 40C1 22 1 13 7 7S22 1 40 1 67 1 73 7Q77 11 78 20C47 26 33 53 1 49Z" fill="white" opacity=".1"/>
+  <path d="M19 40H30C43 40 38 23 52 23H59M30 40C43 40 38 57 52 57H59" fill="none" stroke="white" stroke-width="6"/>
+  <g fill="white">
+    <circle cx="19" cy="40" r="7"/>
+    <circle cx="59" cy="23" r="7"/>
+    <circle cx="59" cy="57" r="7"/>
+  </g>
 </svg>
